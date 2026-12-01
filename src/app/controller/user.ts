@@ -174,9 +174,9 @@ export const Login = async (req: Request, res: Response): Promise<void> => {
     const role = user.getDataValue("role");
     const createdBy = user.getDataValue("createdBy");
 
-    // ✅ Only employee and manager are allowed to log in
-    if (role !== "employee" && role !== "manager") {
-      badRequest(res, "Only sale person and manager are allowed to login");
+    // ✅ Only employee, manager and admin are allowed to log in
+    if (role !== "employee" && role !== "manager" && role !== "admin") {
+      badRequest(res, "Only sale person, manager and admin are allowed to login");
       return;
     }
 
