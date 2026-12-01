@@ -1713,9 +1713,10 @@ export const getCategory = async (
         {
           model: SubCategory,
           as: "subCategories",
-          required: true,
+          required: false,
         },
       ],
+      distinct: true,
       limit: pageLimit,
       offset,
     });

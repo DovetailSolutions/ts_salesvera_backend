@@ -13,5 +13,6 @@ router.post("/adddepartment", tokenCheck, authorizeRoles(...ADMIN_ONLY), Departm
 router.get("/getdepartment", tokenCheck, authorizeRoles(...ADMIN_AND_MANAGER), DepartmentController.getDepartment);
 router.get("/getdepartment/:id", tokenCheck, authorizeRoles(...ADMIN_AND_MANAGER), DepartmentController.getDepartmentById);
 router.patch("/updatedepartment/:id", tokenCheck, authorizeRoles(...ADMIN_ONLY), DepartmentController.updateDepartment);
+router.delete("/deletedepartment/:id", tokenCheck, authorizeRoles(...ADMIN_ONLY), DepartmentController.deleteDepartment);
 
 export default router;

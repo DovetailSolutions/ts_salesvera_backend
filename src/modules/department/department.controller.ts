@@ -19,7 +19,7 @@ export const addDepartment = async (req: Request, res: Response) => {
     const department = await DepartmentService.addDepartment(Number(userData.userId), req.body);
     return createSuccess(res, "Department added successfully", department);
   } catch (error) {
-    if (error instanceof ServiceError) return badRequest(res, error.message);
+    if (error instanceof ServiceError) return badRequest(res, error.message, error.meta ?? {});
     const errorMessage = error instanceof Error ? error.message : "Something went wrong";
     return badRequest(res, errorMessage);
   }
@@ -40,7 +40,7 @@ export const updateDepartment = async (req: Request, res: Response) => {
     const updated = await DepartmentService.updateDepartment(Number(id), Number(userData.userId), userData.role as string | undefined, req.body);
     return createSuccess(res, "Department updated successfully", updated);
   } catch (error) {
-    if (error instanceof ServiceError) return badRequest(res, error.message);
+    if (error instanceof ServiceError) return badRequest(res, error.message, error.meta ?? {});
     const errorMessage = error instanceof Error ? error.message : "Something went wrong";
     return badRequest(res, errorMessage);
   }
@@ -89,7 +89,22 @@ export const getDepartmentById = async (req: Request, res: Response) => {
     const department = await DepartmentService.getDepartmentById(Number(req.params.id), Number(userData.userId), userData.role as string | undefined);
     return createSuccess(res, "Department fetched successfully", department);
   } catch (error) {
-    if (error instanceof ServiceError) return badRequest(res, error.message);
+    if (error instanceof ServiceError) return badRequest(res, error.message, error.meta ?? {});
+    const errorMessage = error instanceof Error ? error.message : "Something went wrong";
+    return badRequest(res, errorMessage);
+  }
+};
+
+export const deleteDepartment = async (req: Request, res: Response) => {
+  try {
+    const userData = req.userData as JwtPayload;
+    if (!userData || !userData.userId) return badRequest(res, "Unauthorized request");
+    const { id } = req.params || {};
+    if (!id || isNaN(Number(id))) return badRequest(res, "Valid department id is required");
+    const result = await DepartmentService.deleteDepartment(Number(id), Number(userData.userId), userData.role as string | undefined);
+    return createSuccess(res, "Department deleted successfully", result);
+  } catch (error) {
+    if (error instanceof ServiceError) return badRequest(res, error.message, error.meta ?? {});
     const errorMessage = error instanceof Error ? error.message : "Something went wrong";
     return badRequest(res, errorMessage);
   }
