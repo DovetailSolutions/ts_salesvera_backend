@@ -1,6 +1,7 @@
 import { ServiceError } from "../shared/serviceError";
 import { hasCompanyAccess } from "../shared/companyAccess";
-import { Branch } from "../../config/dbConnection";
+import { Op, fn, col, where as sqlWhere } from "sequelize";
+import { Branch, Department, User } from "../../config/dbConnection";
 import {
   createDepartment,
   findDepartmentById,
@@ -38,6 +39,29 @@ const assertDepartmentAccess = async (department: any, userId: number, role?: st
   if (Number(department.userId) !== Number(userId)) throw new ServiceError("Department not found");
 };
 
+// One department name per company (case/space-insensitive): "Sales" and
+// "sales " are the same department. Checked on add and on rename.
+const normalizeName = (name: unknown) => String(name ?? "").trim().replace(/\s+/g, " ");
+const assertUniqueName = async (companyId: number | null, deptName: unknown, excludeId?: number) => {
+  if (!companyId) return;
+  const name = normalizeName(deptName);
+  if (!name) return;
+  const clash: any = await (Department as any).findOne({
+    where: {
+      companyId,
+      ...(excludeId ? { id: { [Op.ne]: excludeId } } : {}),
+      [Op.and]: [sqlWhere(fn("lower", fn("trim", col("deptName"))), name.toLowerCase())],
+    },
+    attributes: ["id", "deptName"],
+  });
+  if (clash) {
+    throw new ServiceError(`A department named "${clash.deptName}" already exists in this company.`, 400, {
+      code: "DUPLICATE_DEPARTMENT",
+      departmentId: clash.id,
+    });
+  }
+};
+
 // ============================================================
 // Department service — validation + orchestration. Byte-for-byte port of
 // the previous addDepartment/updateDepartment/getDepartment/
@@ -69,9 +93,10 @@ export const addDepartment = async (userId: number, body: any) => {
   // every Department ends up correctly tenant-scoped instead of null.
   const branch = await requireValidBranch(branchId, companyId ? Number(companyId) : null);
   const resolvedCompanyId = companyId ? Number(companyId) : (branch.companyId ?? null);
+  await assertUniqueName(resolvedCompanyId, deptName);
 
   return createDepartment({
-    deptName,
+    deptName: normalizeName(deptName),
     deptCode,
     deptHead,
     branchId,
@@ -102,7 +127,14 @@ export const updateDepartment = async (id: number, userId: number, role: string 
   }
 
   const d = department as any;
-  if (deptName !== undefined) d.deptName = deptName;
+  if (deptName !== undefined) {
+    // Only a real rename is checked — re-saving an existing (legacy duplicate)
+    // name unchanged must not block saving the rest of the form.
+    if (normalizeName(deptName).toLowerCase() !== normalizeName(d.deptName).toLowerCase()) {
+      await assertUniqueName(d.companyId ?? null, deptName, Number(d.id));
+    }
+    d.deptName = normalizeName(deptName);
+  }
   if (deptCode !== undefined) d.deptCode = deptCode;
   if (deptHead !== undefined) d.deptHead = deptHead;
   if (branchId !== undefined) {
@@ -163,4 +195,23 @@ export const getDepartmentById = async (id: number, userId: number, role?: strin
   if (!department) throw new ServiceError("Department not found");
   await assertDepartmentAccess(department, userId, role);
   return department;
+};
+
+// DELETE /admin/deletedepartment/:id — company owner / admins / super_admin of
+// the department's company. Refused while people are assigned to it (move
+// them to another department first). Nothing else references a department.
+export const deleteDepartment = async (id: number, userId: number, role?: string) => {
+  const department: any = await findDepartmentById(id);
+  if (!department) throw new ServiceError("Department not found");
+  await assertDepartmentAccess(department, userId, role);
+  const people = await (User as any).count({ where: { departmentId: id } });
+  if (people > 0) {
+    throw new ServiceError(
+      `${people} ${people === 1 ? "person is" : "people are"} in this department. Move them to another department first, then delete it.`,
+      400,
+      { code: "DEPARTMENT_IN_USE", people }
+    );
+  }
+  await department.destroy();
+  return { id };
 };
