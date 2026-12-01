@@ -1,14 +1,18 @@
 import { Router, Request, Response } from "express";
 import { JwtPayload } from "jsonwebtoken";
 import { tokenCheck } from "../../config/jwtVerify";
-import { checkPermission } from "../../config/checkPermission";
+import { checkPermission, checkInvoiceUpdatePermission } from "../../config/checkPermission";
 import { createSuccess } from "../../app/middlewear/errorMessage";
 import { handleServiceError } from "../shared/handleServiceError";
 import { cancelSaleOrder, isTallyConnected } from "./saleOrderCancel.service";
+import { cancelProformaInvoice } from "./proformaCancel.service";
 
 // ============================================================
 // GET  /admin/sale-orders/cancel-policy      → { canCancel, tallyConnected }
 // POST /admin/sale-orders/:id/cancel         { reason? }  (also under /api for mobile)
+// POST /admin/proforma-invoices/:id/cancel   { reason? }  (also under /api for mobile)
+//   — same permission as editing that invoice (draft → proformainvoice:update,
+//     otherwise invoice:update); same Tally rules as sale orders.
 // Cancel requires the same permission as changing a sale order's status.
 // ============================================================
 
@@ -37,6 +41,16 @@ router.post("/sale-orders/:id/cancel", tokenCheck, checkPermission("quotation", 
     const { actor, companyId } = caller(req);
     const result = await cancelSaleOrder(Number(req.params.id), actor, companyId, req.body?.reason);
     createSuccess(res, "Sale order cancelled", result);
+  } catch (error) {
+    handleServiceError(res, error);
+  }
+});
+
+router.post("/proforma-invoices/:id/cancel", tokenCheck, checkInvoiceUpdatePermission(), async (req: Request, res: Response) => {
+  try {
+    const { actor, companyId } = caller(req);
+    const result = await cancelProformaInvoice(Number(req.params.id), actor, companyId, req.body?.reason);
+    createSuccess(res, "Proforma invoice cancelled", result);
   } catch (error) {
     handleServiceError(res, error);
   }

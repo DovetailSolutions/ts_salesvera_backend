@@ -2750,7 +2750,7 @@ export const getQuotationPdfList = async (req: Request, res: Response) => {
     const startDate = req.query.startDate as string;
     const endDate = req.query.endDate as string;
     // ✅ Validate status
-    const allowedStatus = ["draft", "accepted", "rejected"];
+    const allowedStatus = ["draft", "accepted", "rejected", "cancelled"];
     if (status && !allowedStatus.includes(status)) {
       return badRequest(res, "Invalid status value");
     }
@@ -2766,10 +2766,12 @@ export const getQuotationPdfList = async (req: Request, res: Response) => {
     //   }
     // };
 
+    // Cancelled orders stay in the list (shown with a "Cancelled" badge and
+    // filterable in the app) so a cancel is visible; only deleted are hidden.
     const whereCondition: any = {
       userId: userData.userId,
       status: {
-        [Op.notIn]: ["cancelled", "deleted"],
+        [Op.notIn]: ["deleted"],
       },
     };
 

@@ -46,6 +46,7 @@ import managerCapabilitiesRoutes from "./modules/managerCapabilities/managerCapa
 import employeeProfileRoutes from "./modules/employeeProfile/employeeProfile.routes";
 import locationRoutes from "./modules/location/location.routes";
 import saleOrderCancelRoutes from "./modules/saleOrder/saleOrderCancel.routes";
+import saleOrderScanRoutes from "./modules/saleOrder/saleOrderScan.routes";
 import assetRoutes from "./modules/asset/asset.routes";
 import clientRoutes from "./modules/client/client.routes";
 import inventoryRoutes from "./modules/inventory/inventory.routes";
@@ -142,6 +143,8 @@ app.use("/admin", employeeProfileRoutes);
 app.use("/admin", locationRoutes);
 app.use("/admin", saleOrderCancelRoutes);
 app.use("/api", saleOrderCancelRoutes);
+app.use("/admin", saleOrderScanRoutes);
+app.use("/api", saleOrderScanRoutes);
 app.use("/admin", assetRoutes);
 app.use("/admin", clientRoutes);
 app.use("/admin", inventoryRoutes);

@@ -18,6 +18,7 @@
   "license": "ISC",
   "description": "",
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.15.0",
     "@aws-sdk/client-s3": "^3.920.0",
     "@getbrevo/brevo": "^5.0.4",
     "@types/node-cron": "^3.0.11",

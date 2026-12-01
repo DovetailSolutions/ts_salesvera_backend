@@ -70,6 +70,15 @@ export const cancelSaleOrder = async (id: number, actor: Actor, callerCompanyId:
 
     await assertCancelAllowedForCompany(orderCompanyId ?? callerCompanyId);
 
+    // An order carrying a Tally GUID lives in Tally — cancel it there.
+    if (order.guid && String(order.guid).trim()) {
+      throw new ServiceError(
+        "This sale order is in Tally, so it can't be cancelled here. Cancel it in Tally — the change will sync.",
+        403,
+        { code: "TALLY_ORDER" }
+      );
+    }
+
     const status = String(order.status || "draft");
     if (CLOSED.includes(status)) {
       throw new ServiceError(`This sale order is already ${status}`, 400, { code: "ALREADY_CLOSED", status });
@@ -106,8 +115,13 @@ export const cancelSaleOrder = async (id: number, actor: Actor, callerCompanyId:
     // 2) The order → cancelled, its stock back.
     order.status = "cancelled";
     await InventoryService.applySaleOrderStock(order, status, "cancelled", actor, transaction);
-    if (reason && order.quotation && typeof order.quotation === "object") {
-      order.quotation = { ...order.quotation, cancelReason: String(reason).slice(0, 500), cancelledAt: new Date().toISOString() };
+    if (order.quotation && typeof order.quotation === "object") {
+      const cancelReason = reason ? String(reason).trim().slice(0, 500) : "";
+      order.quotation = {
+        ...order.quotation,
+        ...(cancelReason ? { cancelReason } : {}),
+        cancelledAt: new Date().toISOString(),
+      };
     }
     await order.save({ transaction });
 
