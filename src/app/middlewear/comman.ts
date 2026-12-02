@@ -127,15 +127,24 @@ export const FindByPhone2 = async(model:any,data:any)=>{
 // channel ("web" | "mobile") is stamped as the "ch" claim — punch-in/out uses it
 // to enforce users.attendanceAccess (modules/shared/attendanceAccess.ts). Optional, so
 // callers that don't pass it behave exactly as before.
+// device (mobile login only) is stamped as "did"/"dn"/"dt" so the device
+// gate (modules/attendanceSecurity/deviceGate.ts) knows which phone a
+// request comes from, even on routes whose body carries no deviceId.
 export const CreateToken = (
   userId: string,
   role: string,
   companyId?: string | number | null,
-  channel?: "web" | "mobile"
+  channel?: "web" | "mobile",
+  device?: { deviceId?: string | null; deviceName?: string | null; deviceType?: string | null } | null
 ) => {
   const payload: any = { userId, role };
   if (companyId) payload.companyId = Number(companyId);
   if (channel) payload.ch = channel;
+  if (device?.deviceId) {
+    payload.did = String(device.deviceId).slice(0, 255);
+    if (device.deviceName) payload.dn = String(device.deviceName).slice(0, 100);
+    if (device.deviceType) payload.dt = String(device.deviceType).slice(0, 50);
+  }
 
   const accessToken = jwt.sign(
     { ...payload, type: "access" },

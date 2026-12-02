@@ -14,6 +14,11 @@ import { checkPermission, checkInvoiceCreatePermission, checkInvoiceViewPermissi
 import { authorizeRoles } from "../middlewear/rbac";
 import getUploadMiddleware from "../../config/fileUploads";
 import { handleCreateMeetingFiles, handleMeetingInPhoto, handleMeetingOutPhoto } from "../../modules/meeting/meetingPhoto";
+import { requireTrustedDevice } from "../../modules/attendanceSecurity/deviceGate";
+// Device security (users.isDeviceSecurityRequired): from a new, unapproved
+// device these are blocked until an admin approves it — like punch-in.
+const meetingDevice = requireTrustedDevice("create or update a meeting");
+const salesDevice = requireTrustedDevice("access sale orders and invoices");
 const profile = getUploadMiddleware("image");
 const meeting = getUploadMiddleware("image");
 const expense = getUploadMiddleware("expense");
@@ -39,14 +44,15 @@ router.get(
 router.post(
   "/createmeeting",
   tokenCheck,
+  meetingDevice,
   handleCreateMeetingFiles,
   Controller.CreateMeeting
 );
 router.get("/clientmeeting",tokenCheck,Controller.getLastMeeting)
 router.get("/my-clients", tokenCheck, Controller.getMyClients)
-router.post("/endmeeting", tokenCheck, handleMeetingOutPhoto, Controller.EndMeeting);
+router.post("/endmeeting", tokenCheck, meetingDevice, handleMeetingOutPhoto, Controller.EndMeeting);
 router.get("/getmeetinglist", tokenCheck, Controller.GetMeetingList);
-router.post("/scheduledupdate", tokenCheck, handleMeetingInPhoto, Controller.scheduled);
+router.post("/scheduledupdate", tokenCheck, meetingDevice, handleMeetingInPhoto, Controller.scheduled);
 router.post("/logout", tokenCheck, Controller.Logout);
 router.post("/device-token", allStaffTokenCheck, Controller.UpdateDeviceToken);
 router.get("/getcategory", tokenCheck, Controller.getCategory);
@@ -78,12 +84,12 @@ router.patch("/updatepassword", tokenCheck, Controller.UpdatePassword);
 // Quotation
 // FIX: quotation routes now require explicit permissions.
 // router.get("/getquotation",tokenCheck,Controller.getQuotation)
-router.post("/getquotationpdf",          tokenCheck, checkPermission("quotation", "view"),   Controller.getQuotationPdf)
-router.get("/getquotationpdflist",        tokenCheck, checkPermission("quotation", "view"),   Controller.getQuotationPdfList)
-router.get("/downloadquotationpdf/:id",   tokenCheck, checkPermission("quotation", "view"),   Controller.downloadQuotationPdf)
+router.post("/getquotationpdf",          tokenCheck, salesDevice, checkPermission("quotation", "view"),   Controller.getQuotationPdf)
+router.get("/getquotationpdflist",        tokenCheck, salesDevice, checkPermission("quotation", "view"),   Controller.getQuotationPdfList)
+router.get("/downloadquotationpdf/:id",   tokenCheck, salesDevice, checkPermission("quotation", "view"),   Controller.downloadQuotationPdf)
 router.get("/getsubcategory/:id",         tokenCheck, Controller.getSubCategory)
-router.post("/addquotation",              tokenCheck, checkPermission("quotation", "create"), Controller.addQuotation)
-router.post('/updatequotation/:id',       tokenCheck, checkPermission("quotation", "update"), Controller.updateQuotation)
+router.post("/addquotation",              tokenCheck, salesDevice, checkPermission("quotation", "create"), Controller.addQuotation)
+router.post('/updatequotation/:id',       tokenCheck, salesDevice, checkPermission("quotation", "update"), Controller.updateQuotation)
 
 router.get("/getcompany",tokenCheck,Controller.getCompany);
 
@@ -93,17 +99,17 @@ router.get("/getBranchall", tokenCheck, Controller.getBranchall);
 // Invoice
 // FIX: invoice routes now require explicit permissions.
 // Draft invoices require invoice:proforma; all other statuses require invoice:create (unchanged).
-router.post("/addinvoice", tokenCheck, checkInvoiceCreatePermission(), Controller.addInvoice);
-router.get("/getinvoice",  tokenCheck, checkInvoiceViewPermission(),   Controller.getInvoice);
+router.post("/addinvoice", tokenCheck, salesDevice, checkInvoiceCreatePermission(), Controller.addInvoice);
+router.get("/getinvoice",  tokenCheck, salesDevice, checkInvoiceViewPermission(),   Controller.getInvoice);
 
 //  router.post("/quotationToInvoice/:id",tokenCheck,Controller.quotationToInvoice);
 
 // record  sale
-router.post("/recordsale",tokenCheck,Controller.recordSale);
-router.get("/getrecordsale",tokenCheck,Controller.getRecordSale);
-router.get("/getrecordsale/:id",tokenCheck,Controller.getRecordSaleById);
-router.patch("/updaterecordsale/:id",tokenCheck,Controller.updateRecordSale);
-router.delete("/deleterecordsale/:id",tokenCheck,Controller.deleteRecordSale);
+router.post("/recordsale",tokenCheck,salesDevice,Controller.recordSale);
+router.get("/getrecordsale",tokenCheck,salesDevice,Controller.getRecordSale);
+router.get("/getrecordsale/:id",tokenCheck,salesDevice,Controller.getRecordSaleById);
+router.patch("/updaterecordsale/:id",tokenCheck,salesDevice,Controller.updateRecordSale);
+router.delete("/deleterecordsale/:id",tokenCheck,salesDevice,Controller.deleteRecordSale);
 
 // ── Notifications ─────────────────────────────────────────────────────────
 router.get("/notifications",                 tokenCheck, NotificationController.getNotifications);
@@ -197,15 +203,15 @@ router.get("/user-expense", tokenCheck, authorizeRoles("manager"), checkPermissi
 router.patch("/approved-expense", tokenCheck, authorizeRoles("manager"), checkPermission("expense", "approve"), AdminController.UpdateExpense);
 
 // ── Meetings (team) ───────────────────────────────────────────────────────────
-router.post("/meetings/schedule", tokenCheck, authorizeRoles("manager"), checkPermission("meeting", "schedule"), MeetingController.scheduleMeeting);
-router.patch("/meetings/:id/reschedule", tokenCheck, authorizeRoles("manager"), checkPermission("meeting", "update"), MeetingController.rescheduleMeeting);
+router.post("/meetings/schedule", tokenCheck, meetingDevice, authorizeRoles("manager"), checkPermission("meeting", "schedule"), MeetingController.scheduleMeeting);
+router.patch("/meetings/:id/reschedule", tokenCheck, meetingDevice, authorizeRoles("manager"), checkPermission("meeting", "update"), MeetingController.rescheduleMeeting);
 router.get("/meetings/dashboard", tokenCheck, authorizeRoles("manager"), checkPermission("meeting", "view"), MeetingController.getMeetingDashboard);
 
 
 // Route aliases for Meetings (supports both /createmeeting, /scheduledupdate, /endmeeting AND /meeting/add, /meeting/start, /meeting/end)
-router.post("/meeting/add", tokenCheck, handleCreateMeetingFiles, Controller.CreateMeeting);
-router.post("/meeting/start", tokenCheck, handleMeetingInPhoto, Controller.scheduled);
-router.post("/meeting/end", tokenCheck, handleMeetingOutPhoto, Controller.EndMeeting);
+router.post("/meeting/add", tokenCheck, meetingDevice, handleCreateMeetingFiles, Controller.CreateMeeting);
+router.post("/meeting/start", tokenCheck, meetingDevice, handleMeetingInPhoto, Controller.scheduled);
+router.post("/meeting/end", tokenCheck, meetingDevice, handleMeetingOutPhoto, Controller.EndMeeting);
 export default router;
 
 
