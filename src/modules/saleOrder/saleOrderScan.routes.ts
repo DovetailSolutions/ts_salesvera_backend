@@ -1,15 +1,17 @@
 import { Router, Request, Response, NextFunction } from "express";
 import multer from "multer";
 import { tokenCheck } from "../../config/jwtVerify";
-import { checkPermission } from "../../config/checkPermission";
+import { checkPermission, checkInvoiceCreatePermission } from "../../config/checkPermission";
 import { badRequest, createSuccess } from "../../app/middlewear/errorMessage";
 import { handleServiceError } from "../shared/handleServiceError";
 import { scanSaleOrderImage } from "./saleOrderScan.service";
 
 // ============================================================
 // POST /api/sale-orders/scan   multipart field "image"
+// POST /api/invoices/scan      multipart field "image"
 // Reads a photo of an order and returns fields to pre-fill the mobile
-// "New Sales Order" form. Same permission as creating a sale order.
+// "New Sales Order" / "New Performa Invoice" form. Each route needs the same
+// permission as creating that document.
 // ============================================================
 
 const MAX_MB = 10;
@@ -29,20 +31,17 @@ const handleUpload = (req: Request, res: Response, next: NextFunction): void => 
 
 const router = Router();
 
-router.post(
-  "/sale-orders/scan",
-  tokenCheck,
-  checkPermission("quotation", "create"),
-  handleUpload,
-  async (req: Request, res: Response) => {
-    try {
-      if (!req.file) return badRequest(res, "Please attach a photo of the order.");
-      const data = await scanSaleOrderImage(req.file.buffer, req.file.mimetype);
-      createSuccess(res, "Order details extracted", data);
-    } catch (error) {
-      handleServiceError(res, error);
-    }
-  },
-);
+const scanHandler = async (req: Request, res: Response) => {
+  try {
+    if (!req.file) return badRequest(res, "Please attach a photo of the order.");
+    const data = await scanSaleOrderImage(req.file.buffer, req.file.mimetype);
+    createSuccess(res, "Order details extracted", data);
+  } catch (error) {
+    handleServiceError(res, error);
+  }
+};
+
+router.post("/sale-orders/scan", tokenCheck, checkPermission("quotation", "create"), handleUpload, scanHandler);
+router.post("/invoices/scan", tokenCheck, checkInvoiceCreatePermission(), handleUpload, scanHandler);
 
 export default router;
