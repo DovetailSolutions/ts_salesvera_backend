@@ -151,6 +151,9 @@ export const sendNotificationWithResult = async (payload: NotificationPayload): 
           });
           firebaseData.notificationId = String(notification.id);
           firebaseData.type = type;
+          // The app opens the right chat on tap from senderId (DM) / roomId
+          // (group); without senderId the tap handler had nothing to open.
+          if (senderId != null) firebaseData.senderId = String(senderId);
 
           await sendPushNotification({
             token: tokens,
