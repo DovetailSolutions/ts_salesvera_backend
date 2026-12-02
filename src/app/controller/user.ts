@@ -244,7 +244,8 @@ export const Login = async (req: Request, res: Response): Promise<void> => {
       String(userId),
       String(role),
       companyId,
-      "mobile"
+      "mobile",
+      { deviceId, deviceName: devicename || devicemodel, deviceType }
     );
 
     // The refresh token is no longer written to users.refreshToken: nothing
@@ -2388,7 +2389,9 @@ export const ReFressToken = async (
       String(user.getDataValue("id")),
       String(user.getDataValue("role")),
       carriedCompanyId,
-      "mobile" // /api/refreshtoken is the mobile app's refresh (see shared/attendanceAccess)
+      "mobile", // /api/refreshtoken is the mobile app's refresh (see shared/attendanceAccess)
+      // Keep the login device on the refreshed token (device gate reads it).
+      { deviceId: (userData as any)?.did, deviceName: (userData as any)?.dn, deviceType: (userData as any)?.dt }
     );
 
     // FIX: no longer persisted (see Login) — this endpoint is now read-only,

@@ -5,6 +5,10 @@ import { checkPermission, checkInvoiceCreatePermission } from "../../config/chec
 import { badRequest, createSuccess } from "../../app/middlewear/errorMessage";
 import { handleServiceError } from "../shared/handleServiceError";
 import { scanSaleOrderImage } from "./saleOrderScan.service";
+import { requireTrustedDevice } from "../attendanceSecurity/deviceGate";
+
+// Mobile (/api) only — blocked from a new device until an admin approves it.
+const salesDevice = requireTrustedDevice("access sale orders and invoices");
 
 // ============================================================
 // POST /api/sale-orders/scan   multipart field "image"
@@ -41,7 +45,7 @@ const scanHandler = async (req: Request, res: Response) => {
   }
 };
 
-router.post("/sale-orders/scan", tokenCheck, checkPermission("quotation", "create"), handleUpload, scanHandler);
-router.post("/invoices/scan", tokenCheck, checkInvoiceCreatePermission(), handleUpload, scanHandler);
+router.post("/sale-orders/scan", tokenCheck, salesDevice, checkPermission("quotation", "create"), handleUpload, scanHandler);
+router.post("/invoices/scan", tokenCheck, salesDevice, checkInvoiceCreatePermission(), handleUpload, scanHandler);
 
 export default router;

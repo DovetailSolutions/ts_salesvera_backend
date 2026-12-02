@@ -5,6 +5,10 @@ import { checkPermission, checkInvoiceUpdatePermission } from "../../config/chec
 import { createSuccess } from "../../app/middlewear/errorMessage";
 import { handleServiceError } from "../shared/handleServiceError";
 import { cancelSaleOrder, isTallyConnected } from "./saleOrderCancel.service";
+import { requireTrustedDevice } from "../attendanceSecurity/deviceGate";
+
+// Mobile (/api) only — blocked from a new device until an admin approves it.
+const salesDevice = requireTrustedDevice("access sale orders and invoices");
 import { cancelProformaInvoice } from "./proformaCancel.service";
 
 // ============================================================
@@ -26,7 +30,7 @@ const caller = (req: Request) => {
   };
 };
 
-router.get("/sale-orders/cancel-policy", tokenCheck, async (req: Request, res: Response) => {
+router.get("/sale-orders/cancel-policy", tokenCheck, salesDevice, async (req: Request, res: Response) => {
   try {
     const { companyId } = caller(req);
     const tallyConnected = await isTallyConnected(companyId);
@@ -36,7 +40,7 @@ router.get("/sale-orders/cancel-policy", tokenCheck, async (req: Request, res: R
   }
 });
 
-router.post("/sale-orders/:id/cancel", tokenCheck, checkPermission("quotation", "update"), async (req: Request, res: Response) => {
+router.post("/sale-orders/:id/cancel", tokenCheck, salesDevice, checkPermission("quotation", "update"), async (req: Request, res: Response) => {
   try {
     const { actor, companyId } = caller(req);
     const result = await cancelSaleOrder(Number(req.params.id), actor, companyId, req.body?.reason);

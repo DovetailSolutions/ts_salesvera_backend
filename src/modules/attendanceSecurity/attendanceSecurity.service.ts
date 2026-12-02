@@ -14,10 +14,11 @@ import * as Repo from "./attendanceSecurity.repository";
 // attendancePunchOut (see the enforcement points there) and from the
 // admin-facing attendanceSecurity.routes.ts.
 //
-// IMPORTANT: like geoFencing.service.ts's checkUserGeoFencing, the two
-// enforcement functions here (getUserSecurityFlags, checkDeviceSecurity)
-// must only ever be called from the attendance punch flow — never a
-// general access gate.
+// The two enforcement functions here (getUserSecurityFlags,
+// checkDeviceSecurity) are called from the attendance punch flow and from
+// requireTrustedDevice (deviceGate.ts), which applies the same device
+// binding to meetings, sale orders, proforma invoices and invoices on the
+// mobile /api routes. Nothing else should use them as an access gate.
 // ============================================================
 
 export interface UserSecurityFlags {
@@ -72,10 +73,13 @@ export const checkDeviceSecurity = async (
   companyId: number | null,
   deviceId: string | undefined,
   deviceName: string | undefined,
-  deviceType: string | undefined
+  deviceType: string | undefined,
+  // What the user was trying to do — shown in the admin's notification.
+  action: string = "mark attendance",
+  missingDeviceMessage: string = "A device identifier is required to mark attendance."
 ): Promise<{ deviceStatus: "trusted_new" | "trusted" }> => {
   if (!deviceId) {
-    throw new ServiceError("A device identifier is required to mark attendance.", 400, {
+    throw new ServiceError(missingDeviceMessage, 400, {
       code: "DEVICE_ID_MISSING",
     });
   }
@@ -168,7 +172,7 @@ export const checkDeviceSecurity = async (
     eventType: "DEVICE_CHANGE_REQUESTED",
     deviceChangeRequestId: created.id,
   });
-  notifyDeviceChangeRequested(userId, companyId, created.id, deviceName);
+  notifyDeviceChangeRequested(userId, companyId, created.id, deviceName, action);
   throw new ServiceError(
     "This device isn't recognized. A request to use it has been sent to your admin for approval.",
     403,
@@ -487,7 +491,8 @@ const notifyDeviceChangeRequested = (
   userId: number,
   companyId: number | null,
   requestId: number,
-  deviceName?: string | null
+  deviceName?: string | null,
+  action: string = "mark attendance"
 ): void => {
   (async () => {
     const [user, adminIds] = await Promise.all([Repo.findUserById(userId), getCompanyAdminIds(companyId)]);
@@ -500,8 +505,8 @@ const notifyDeviceChangeRequested = (
           senderId: userId,
           type: NotificationType.SYSTEM,
           title: "Device Change Request",
-          body: `${userLabel} is trying to mark attendance from a new device${deviceName ? ` (${deviceName})` : ""}.`,
-          data: { kind: "device_change_request", requestId, userId },
+          body: `${userLabel} is trying to ${action} from a new device${deviceName ? ` (${deviceName})` : ""}.`,
+          data: { kind: "device_change_request", requestId, userId, action },
         })
       )
     );
@@ -519,7 +524,7 @@ const notifyUserDeviceRequestReviewed = (
     type: NotificationType.SYSTEM,
     title: approved ? "Device Change Approved" : "Device Change Rejected",
     body: approved
-      ? "Your new device has been approved. You can now mark attendance from this device."
+      ? "Your new device has been approved. You can now use the app from this device."
       : `Your device change request was rejected.${reason ? ` Reason: ${reason}` : ""}`,
     data: { kind: "device_change_reviewed", requestId, approved },
   }).catch((err) => console.error("attendanceSecurity: user device-review notification failed:", err));
