@@ -1,23 +1,82 @@
-import { Meeting } from "../config/dbConnection";
+import fs from "fs";
+import path from "path";
 import admin from "firebase-admin";
+import { Op } from "sequelize";
 
 // ✅ Initialize Firebase Admin SDK
+//
+// The service-account JSON is gitignored, and `tsc` never copies it into
+// dist/ (it is loaded with require(), not imported). So the old hard-coded
+// require("../Notigication/<file>.json") worked under `npm run dev` (src/)
+// but resolved to dist/Notigication/<file>.json in production, which never
+// exists — Firebase stayed uninitialised and every push failed silently.
+//
+// Credentials are now looked up, in order:
+//   1. FIREBASE_SERVICE_ACCOUNT   — the JSON itself (raw, or base64-encoded)
+//   2. FIREBASE_SERVICE_ACCOUNT_PATH / GOOGLE_APPLICATION_CREDENTIALS — a file path
+//   3. the legacy file name, in dist/Notigication OR src/Notigication
+const LEGACY_FILE = "salesvera-firebase-adminsdk-fbsvc-28c5e29ae4.json";
+
+const loadServiceAccount = (): { account: admin.ServiceAccount; source: string } | null => {
+  const inline = process.env.FIREBASE_SERVICE_ACCOUNT?.trim();
+  if (inline) {
+    const text = inline.startsWith("{") ? inline : Buffer.from(inline, "base64").toString("utf8");
+    return { account: JSON.parse(text), source: "FIREBASE_SERVICE_ACCOUNT env" };
+  }
+  const candidates = [
+    process.env.FIREBASE_SERVICE_ACCOUNT_PATH,
+    process.env.GOOGLE_APPLICATION_CREDENTIALS,
+    path.resolve(__dirname, "../Notigication", LEGACY_FILE),
+    path.resolve(process.cwd(), "src/Notigication", LEGACY_FILE),
+    path.resolve(process.cwd(), "dist/Notigication", LEGACY_FILE),
+  ].filter((p): p is string => !!p && p.trim() !== "");
+  for (const p of candidates) {
+    const abs = path.resolve(p);
+    if (fs.existsSync(abs)) {
+      return { account: JSON.parse(fs.readFileSync(abs, "utf8")), source: abs };
+    }
+  }
+  return null;
+};
+
 try {
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const serviceAccount = require("../Notigication/salesvera-firebase-adminsdk-fbsvc-28c5e29ae4.json");
   if (!admin.apps.length) {
-    admin.initializeApp({
-      credential: admin.credential.cert(serviceAccount as admin.ServiceAccount),
-    });
-    console.log("🔥 Firebase Admin SDK initialized successfully.");
+    const loaded = loadServiceAccount();
+    if (!loaded) {
+      console.error(
+        "❌ Firebase credentials NOT found — push notifications are DISABLED. " +
+          "Set FIREBASE_SERVICE_ACCOUNT (JSON or base64) or FIREBASE_SERVICE_ACCOUNT_PATH in .env."
+      );
+    } else {
+      admin.initializeApp({ credential: admin.credential.cert(loaded.account) });
+      console.log(`🔥 Firebase Admin SDK initialized (credentials: ${loaded.source}).`);
+    }
   }
 } catch (error: any) {
-  if (error?.code === "MODULE_NOT_FOUND") {
-    console.warn("⚠️  Firebase credentials file not found — push notifications disabled.");
-  } else {
-    console.error("❌ Firebase Admin initialization error:", error);
-  }
+  console.error("❌ Firebase Admin initialization error:", error?.message || error);
 }
+
+export const isFirebaseReady = () => admin.apps.length > 0;
+
+// FCM error codes meaning the token is dead for good — the app was
+// uninstalled, the token rotated, or it belongs to another Firebase project.
+const DEAD_TOKEN_CODES = new Set([
+  "messaging/registration-token-not-registered",
+  "messaging/invalid-registration-token",
+  "messaging/mismatched-credential",
+]);
+
+// Deactivate dead tokens so they stop being sent to (and stop hiding the
+// real failure count in the logs).
+const deactivateTokens = async (tokens: string[]) => {
+  if (tokens.length === 0) return;
+  try {
+    await Device.update({ isActive: false }, { where: { deviceToken: { [Op.in]: tokens } } });
+    console.warn(`🧹 Deactivated ${tokens.length} dead FCM token(s).`);
+  } catch (err: any) {
+    console.error("⚠️ Could not deactivate dead FCM tokens:", err?.message || err);
+  }
+};
 
 export interface NotifyPayload {
   token: string | string[]; // accepts single or multiple
@@ -35,6 +94,10 @@ export const  sendPushNotification = async ({
   try {
     if (!token || (Array.isArray(token) && token.length === 0)) {
       return { success: false, error: "No valid tokens provided" };
+    }
+    if (!isFirebaseReady()) {
+      console.error("❌ Push skipped: Firebase Admin is not initialised (credentials missing).");
+      return { success: false, error: "Firebase not configured" };
     }
 
     // ✅ Case A → Single Device
@@ -91,12 +154,26 @@ export const  sendPushNotification = async ({
 
       const response = await admin.messaging().sendEachForMulticast(message);
       console.log(`✅ Push sent to ${response.successCount} devices. Failures: ${response.failureCount}`);
+
+      // Previously only the failure COUNT was logged, so the reason (bad
+      // credentials, dead token, APNs not configured, …) was never visible.
+      if (response.failureCount > 0) {
+        const dead: string[] = [];
+        response.responses.forEach((r, i) => {
+          if (r.success) return;
+          const code = r.error?.code || "unknown";
+          console.error(`   ↳ token …${token[i].slice(-8)} failed: ${code} — ${r.error?.message}`);
+          if (DEAD_TOKEN_CODES.has(code)) dead.push(token[i]);
+        });
+        await deactivateTokens(dead);
+      }
       return { success: true, response };
     }
 
     return { success: false, error: "Invalid token type" };
-  } catch (error) {
-    console.error("❌ Push send error:", error);
+  } catch (error: any) {
+    console.error("❌ Push send error:", error?.code || "", error?.message || error);
+    if (typeof token === "string" && DEAD_TOKEN_CODES.has(error?.code)) await deactivateTokens([token]);
     return { success: false, error };
   }
 };
