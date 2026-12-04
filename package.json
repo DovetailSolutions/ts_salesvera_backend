@@ -11,7 +11,8 @@
     "migrate:tenantId": "ts-node src/scripts/migrateTenantId.ts",
     "db:bootstrap:local": "ts-node src/scripts/localDbBootstrap.ts",
     "db:migrate": "ts-node src/scripts/migrate.ts",
-    "test": "node --test --test-concurrency=1 \"tests/api/*.test.mjs\""
+    "test": "node --test --test-concurrency=1 \"tests/api/*.test.mjs\"",
+    "test:unit": "node --test --require ts-node/register/transpile-only \"tests/unit/*.test.ts\""
   },
   "keywords": [],
   "author": "",

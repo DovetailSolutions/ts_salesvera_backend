@@ -537,6 +537,13 @@ export const login = async (body: any, meta: { deviceId?: string | null; userAge
   const isPasswordValid = await bcrypt.compare(password, hashedPassword);
   if (!isPasswordValid) throw new ServiceError("Invalid email or password");
 
+  // Deactivated (or deleted) accounts can't sign in.
+  const accountStatus = user.get("status") as string | undefined;
+  if (accountStatus === "deActive") {
+    throw new ServiceError("Your account has been deactivated. Please contact your admin.", 403, { code: "ACCOUNT_DEACTIVATED" });
+  }
+  if (accountStatus && accountStatus !== "active") throw new ServiceError("Invalid email or password");
+
   const userId = user.get("id") as number;
 
   // Expired/suspended tenant. The owner ("user") AND the tenant's admins may

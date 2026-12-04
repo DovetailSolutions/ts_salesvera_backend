@@ -168,6 +168,16 @@ export const Login = async (req: Request, res: Response): Promise<void> => {
       badRequest(res, "Invalid email or password");
       return;
     }
+    // Deactivated (or deleted) accounts can't sign in.
+    const accountStatus = user.getDataValue("status");
+    if (accountStatus === "deActive") {
+      forbidden(res, "Your account has been deactivated. Please contact your admin.", { code: "ACCOUNT_DEACTIVATED" });
+      return;
+    }
+    if (accountStatus && accountStatus !== "active") {
+      badRequest(res, "Invalid email or password");
+      return;
+    }
 
     // ✅ Resolve companyId for token: employee → manager → admin → company
     const userId = user.getDataValue("id");
