@@ -21,6 +21,16 @@ export const registerIo = (io: Server) => {
   _io = io;
 };
 
+// Signs a user out of every open web tab / app right away (account
+// deactivated): tells their sockets why, then disconnects them. The socket
+// handshake refuses inactive users, so they can't reconnect.
+export const forceLogoutUser = (userId: number, reason: string, message: string): void => {
+  if (!_io) return;
+  const room = `user_${userId}`;
+  _io.to(room).emit("force_logout", { reason, message });
+  _io.in(room).disconnectSockets(true);
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 🗂️  In-memory userId → Set<socketId> map (Supports multiple devices)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -138,6 +148,9 @@ export const sendNotificationWithResult = async (payload: NotificationPayload): 
 
     // 3️⃣ Real-time delivery via Firebase
     if (!payload.skipPush) try {
+      // No phone push to an account an admin deactivated.
+      const receiverRow: any = await User.findByPk(receiverId, { attributes: ["status"] });
+      if (receiverRow && receiverRow.status !== "active") return notification;
       const devices = await Device.findAll({
         where: { userId: receiverId, isActive: true }
       });

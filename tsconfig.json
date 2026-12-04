@@ -20,5 +20,7 @@
     "esModuleInterop": true,
     "resolveJsonModule": true,   // ✅ Add this
     "skipLibCheck": true         // ✅ Optional but recommended
-  }
+  },
+  // tests/ run with ts-node (npm run test:unit) — not part of the build.
+  "exclude": ["node_modules", "dist", "tests"]
 }

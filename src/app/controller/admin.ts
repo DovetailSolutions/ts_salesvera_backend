@@ -212,6 +212,22 @@ export const GetAllUser = async (
     if (branchId) where.branchId = Number(branchId);
     if (departmentId) where.departmentId = Number(departmentId);
 
+    // Optional ?reportsTo= — who a person reports to (their "Assigned Under"):
+    //   "admin"  → directly under an admin / the owner (not under a manager)
+    //   <userId> → directly under that person (e.g. one manager's team)
+    const reportsTo = typeof req.query.reportsTo === "string" ? req.query.reportsTo.trim() : "";
+    if (reportsTo === "admin") {
+      where[Op.and] = [
+        ...(where[Op.and] || []),
+        { id: { [Op.in]: literal(`(SELECT uc.user_id FROM "UserCreators" uc JOIN users c ON c.id = uc.created_by_user_id WHERE c.role IN ('admin','user','super_admin'))`) } },
+      ];
+    } else if (/^\d+$/.test(reportsTo)) {
+      where[Op.and] = [
+        ...(where[Op.and] || []),
+        { id: { [Op.in]: literal(`(SELECT uc.user_id FROM "UserCreators" uc WHERE uc.created_by_user_id = ${Number(reportsTo)})`) } },
+      ];
+    }
+
     if (search) {
       const term = String(search).trim();
       where[Op.or] = [
@@ -245,6 +261,7 @@ export const GetAllUser = async (
         "createdAt",
         "canViewAllBranches",
         "attendanceAccess",
+        "status",
       ],
       where,
       offset,

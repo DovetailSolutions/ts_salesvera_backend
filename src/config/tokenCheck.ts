@@ -185,6 +185,17 @@ export const createTokenCheck = (allowedRoles: string[]) => {
       })) as any;
 
       if (!item) {
+        // Deactivated by an admin: 401 with a clear code so the web app and
+        // the mobile app sign out instead of retrying.
+        const deactivated = (await User.findOne({ where: { id, status: "deActive" }, attributes: ["id"] })) as any;
+        if (deactivated) {
+          return res.status(401).json({
+            code: "401",
+            success: false,
+            message: "Your account has been deactivated. Please contact your admin.",
+            data: { code: "ACCOUNT_DEACTIVATED" },
+          });
+        }
         return res.status(403).json({
           code: "403",
           success: false,

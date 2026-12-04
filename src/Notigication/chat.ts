@@ -270,6 +270,13 @@ export const initChatSocket = (io: Server) => {
 
       const { userId, role, companyId } = decoded;
 
+      // A user an admin deactivated can't open a socket (same rule as
+      // tokenCheck on the HTTP side).
+      const statusRow: any = await User.findByPk(Number(userId), { attributes: ["status"] });
+      if (!statusRow || statusRow.status !== "active") {
+        return next(new Error(statusRow?.status === "deActive" ? "ACCOUNT_DEACTIVATED" : "Authentication error"));
+      }
+
       console.log(
         `SOCKET: Authenticated ${socket.id} — userId: ${userId}, role: ${role}`
       );
