@@ -5,6 +5,8 @@ export class MeetingUser extends Model {
   public name!: string;
   public email?: string;
   public mobile!: string;
+  // Dialling code for `mobile` (which holds the 10-digit national number).
+  public countryCode!: string;
   public companyId!: number;
   public userId!: number;
   public customerType!: string;
@@ -45,6 +47,14 @@ export const UserModel = (sequelize: Sequelize) => {
       mobile: {
         type: DataTypes.STRING,
         allowNull: true,
+      },
+
+      // Only India (+91) for now — see client.service.ts.
+      countryCode: {
+        type: DataTypes.STRING(8),
+        allowNull: true,
+        defaultValue: "+91",
+        field: "country_code",
       },
 
       userId: {

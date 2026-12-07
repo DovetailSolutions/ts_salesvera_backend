@@ -221,17 +221,40 @@ export const generatePassword = (): string => {
   }
   return password;
 };// ✅ Forgot Password OTP Email
+// "06 Dec 2026, 11:19 AM IST" — always India time, whatever the server's
+// own timezone, so the times in the mail match the reader's clock.
+export const formatIST = (d: Date): string =>
+  `${new Intl.DateTimeFormat("en-IN", {
+    timeZone: "Asia/Kolkata",
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true,
+  })
+    .format(d)
+    .replace(/\b(am|pm)\b/, (m) => m.toUpperCase())} IST`;
+
 export const forgotpassword = async (
   subject: string,
   otp: string,
-  email: string
+  email: string,
+  // When the OTP stops working (the value saved on the user). Defaults to
+  // 10 minutes from now for any caller that doesn't pass it.
+  expiresAt?: Date | null
 ) => {
+  const requestedAt = new Date();
+  const validUntil = expiresAt ? new Date(expiresAt) : new Date(requestedAt.getTime() + 10 * 60 * 1000);
+  const minutes = Math.max(1, Math.round((validUntil.getTime() - requestedAt.getTime()) / 60000));
+  const requestedText = formatIST(requestedAt);
+  const validText = formatIST(validUntil);
   try {
     const response = await transporter.sendMail({
       from: `"Support Team 👨‍💻" <${process.env.EMAIL_FROM || "salesvera@dovetailsolutions.in"}>`,
       to: email,
       subject,
-      text: `Your OTP for password reset is: ${otp}. Valid for 10 minutes.`,
+      text: `Your OTP for password reset is: ${otp}. Requested at ${requestedText}. Valid for ${minutes} minutes, until ${validText}.`,
       html: `
         <div style="font-family: Arial, sans-serif; color: #333;">
           <h2 style="color:#4CAF50;">Password Reset OTP</h2>
@@ -241,7 +264,12 @@ export const forgotpassword = async (
             <h1 style="letter-spacing:5px; color:#4CAF50;">${otp}</h1>
           </div>
 
-          <p>This OTP is valid for <b>10 minutes</b>. If you did not request this, please ignore this email.</p>
+          <table style="margin:14px 0; font-size:14px; color:#333;">
+            <tr><td style="padding:2px 12px 2px 0; color:#666;">Requested at</td><td><b>${requestedText}</b></td></tr>
+            <tr><td style="padding:2px 12px 2px 0; color:#666;">Valid until</td><td><b>${validText}</b></td></tr>
+          </table>
+
+          <p>This OTP is valid for <b>${minutes} minutes</b>. If you did not request this, please ignore this email.</p>
           
           <p style="margin-top:25px;">Best regards,<br><b>Support Team 👨‍💻</b></p>
         </div>

@@ -3,7 +3,8 @@ import { Op } from "sequelize";
 import { sequelize, Category, SubCategory } from "../../config/dbConnection";
 import { ServiceError } from "../shared/serviceError";
 import { StockMovement } from "./inventory.models";
-import { Actor, resolveInventoryOwnerId } from "./inventory.service";
+import { Actor, resolveInventoryOwnerId, applyStockInput } from "./inventory.service";
+import { getTallyBranchLock } from "../shared/tallyBranchLock";
 
 // ============================================================
 // Bulk upload of inventory items (sub-categories) from CSV or Excel.
@@ -111,6 +112,26 @@ interface ValidRow {
   discountEditable: boolean;
 }
 
+// Update mode: an item already in the category. Only the cells that are
+// filled in AND differ from the saved item are changed; a blank cell keeps
+// the current value.
+interface UpdateRow {
+  row: number;
+  id: number;
+  categoryName: string;
+  name: string;
+  changes: Record<string, any>; // sub_categories columns
+  stock: { trackStock?: boolean; stockQuantity?: number } | null;
+  changedFields: string[]; // human labels, for the report
+}
+
+export interface BulkOptions {
+  // true → existing items (same category + name) are updated instead of refused.
+  update?: boolean;
+  // The company the caller acts in (Tally-connected companies can't change stock here).
+  companyId?: number | null;
+}
+
 const readRows = (file: Express.Multer.File | undefined): string[][] => {
   if (!file || !file.buffer || file.size === 0) throw new ServiceError("Please upload a CSV or Excel file");
   const isExcel = (file.originalname || "").toLowerCase().endsWith(".xlsx");
@@ -178,8 +199,10 @@ const requireInventoryManager = async (actor: Actor) => {
   return resolveInventoryOwnerId(Number(actor.userId), actor.role);
 };
 
-const validateFile = async (ownerId: number, file: Express.Multer.File | undefined) => {
+const validateFile = async (ownerId: number, file: Express.Multer.File | undefined, opts: BulkOptions = {}) => {
   const { dataRows, get, unknownColumns } = parseFile(file);
+  const update = !!opts.update;
+  const tallyConnected = update && opts.companyId ? !!(await getTallyBranchLock(Number(opts.companyId)))?.tallyConnected : false;
 
   // This user's categories (what their Inventory page lists), by name.
   const categories: any[] = await Category.findAll({ where: { adminId: ownerId }, attributes: ["id", "category_name"] });
@@ -193,10 +216,12 @@ const validateFile = async (ownerId: number, file: Express.Multer.File | undefin
   const existing: any[] = categories.length
     ? await SubCategory.findAll({
         where: { CategoryId: { [Op.in]: categories.map((c) => c.id) } },
-        attributes: ["CategoryId", "sub_category_name"],
       })
     : [];
-  const existingKeys = new Set(existing.map((s) => `${s.CategoryId}:${normalizeName(String(s.sub_category_name || ""))}`));
+  const existingByKey = new Map<string, any>(existing.map((s) => [`${s.CategoryId}:${normalizeName(String(s.sub_category_name || ""))}`, s]));
+  const existingKeys = new Set(existingByKey.keys());
+  const updates: UpdateRow[] = [];
+  let unchanged = 0;
 
   const errors: RowError[] = [];
   const valid: ValidRow[] = [];
@@ -234,11 +259,62 @@ const validateFile = async (ownerId: number, file: Express.Multer.File | undefin
     const priceEditable = attempt(() => parseYesNo(get(cells, "priceEditable"), "Price editable")) ?? false;
     const discountEditable = attempt(() => parseYesNo(get(cells, "discountEditable"), "Discount editable")) ?? false;
 
+    let current: any = null;
     if (category && name) {
       const key = `${category.id}:${normalizeName(name)}`;
-      if (existingKeys.has(key)) messages.push(`"${name}" already exists in ${category.category_name}`);
-      else if (seenInFile.has(key)) messages.push(`"${name}" is repeated in this file (also on row ${seenInFile.get(key)})`);
+      if (seenInFile.has(key)) messages.push(`"${name}" is repeated in this file (also on row ${seenInFile.get(key)})`);
+      else if (existingKeys.has(key) && !update) messages.push(`"${name}" already exists in ${category.category_name}`);
       else seenInFile.set(key, line);
+      if (update) current = existingByKey.get(key) || null;
+    }
+
+    // ── Update an existing item (update mode) ──
+    if (current) {
+      const has = (f: string) => get(cells, f) !== "";
+      // "Stock" without Track stock is fine here when the item already tracks stock.
+      const tracking = has("trackStock") ? trackStock : !!current.trackStock;
+      const stockMsgIndex = messages.indexOf("Stock is only for items with Track stock = Yes (services have no stock)");
+      if (stockMsgIndex >= 0 && tracking) {
+        messages.splice(stockMsgIndex, 1);
+        stockQuantity = attempt(() => parseNumber(stockText, "Stock", 0, 1e11 - 1));
+      }
+      if (has("stockQuantity") && !tracking && stockMsgIndex < 0) messages.push("Stock is only for items with Track stock = Yes (services have no stock)");
+      if (messages.length) {
+        errors.push({ row: line, messages });
+        continue;
+      }
+      const changes: Record<string, any> = {};
+      const changed: string[] = [];
+      const set = (col: string, label: string, next: any, prev: any, eq = (a: any, b: any) => a === b) => {
+        if (!eq(next, prev)) { changes[col] = next; changed.push(label); }
+      };
+      const sameNum = (a: any, b: any) => Number(a) === Number(b);
+      set("amount", "Amount", String(amount), current.amount, sameNum);
+      if (!sameNum(gst, current.gst ?? current.text)) { changes.gst = String(gst); changes.text = String(gst); changed.push("GST %"); }
+      if (has("unit")) set("unit", "Unit", unit, current.unit);
+      if (has("hsnCode")) set("hsnCode", "HSN / SAC", hsnCode, current.hsnCode);
+      if (has("baseUnit")) set("baseUnit", "Base unit", baseUnit, current.baseUnit);
+      if (has("secondaryUnit")) set("secondaryUnit", "Secondary unit", secondaryUnit, current.secondaryUnit);
+      if (has("gstEditable")) set("gstedit", "GST editable", gstEditable, !!current.gstedit);
+      if (has("priceEditable")) set("totaledit", "Price editable", priceEditable, !!current.totaledit);
+      if (has("discountEditable")) set("discountedit", "Discount editable", discountEditable, !!current.discountedit);
+
+      let stock: UpdateRow["stock"] = null;
+      const trackChange = has("trackStock") && trackStock !== !!current.trackStock;
+      const qtyChange = has("stockQuantity") && tracking && stockQuantity !== null && Number(stockQuantity) !== Number(current.stockQuantity ?? 0);
+      if (trackChange || qtyChange) {
+        if (tallyConnected || current.stockFromTally) {
+          errors.push({ row: line, messages: ["Stock for this item is managed from Tally and can't be changed here — leave Track Stock / Stock as they are"] });
+          continue;
+        }
+        stock = {};
+        if (trackChange) { stock.trackStock = trackStock; changed.push("Track stock"); }
+        if (qtyChange) { stock.stockQuantity = stockQuantity as number; changed.push("Stock"); }
+      }
+
+      if (changed.length === 0) unchanged++;
+      else updates.push({ row: line, id: Number(current.id), categoryName: String(category.category_name), name: String(current.sub_category_name), changes, stock, changedFields: changed });
+      continue;
     }
 
     if (messages.length) {
@@ -267,11 +343,15 @@ const validateFile = async (ownerId: number, file: Express.Multer.File | undefin
 
   return {
     totalRows: dataRows.length,
-    validRows: valid.length,
+    validRows: valid.length + updates.length + unchanged,
     invalidRows: errors.length,
+    newRows: valid.length,
+    updateRows: updates.length,
+    unchangedRows: unchanged,
     errors,
     unknownColumns,
     valid,
+    updates,
   };
 };
 
@@ -287,15 +367,20 @@ const previewOf = (v: ValidRow) => ({
   stockQuantity: v.stockQuantity,
 });
 
-export const validateBulkItems = async (actor: Actor, file: Express.Multer.File | undefined) => {
+const updatePreviewOf = (u: UpdateRow) => ({ row: u.row, category: u.categoryName, name: u.name, changed: u.changedFields });
+
+export const validateBulkItems = async (actor: Actor, file: Express.Multer.File | undefined, opts: BulkOptions = {}) => {
   const ownerId = await requireInventoryManager(actor);
-  const { valid, ...report } = await validateFile(ownerId, file);
-  return { ...report, preview: valid.slice(0, 20).map(previewOf) };
+  const { valid, updates, ...report } = await validateFile(ownerId, file, opts);
+  return { ...report, preview: valid.slice(0, 20).map(previewOf), updatePreview: updates.slice(0, 50).map(updatePreviewOf) };
 };
 
-export const importBulkItems = async (actor: Actor, file: Express.Multer.File | undefined) => {
+export const importBulkItems = async (actor: Actor, file: Express.Multer.File | undefined, opts: BulkOptions = {}) => {
   const ownerId = await requireInventoryManager(actor);
-  const { valid, ...report } = await validateFile(ownerId, file);
+  const { valid, updates, ...report } = await validateFile(ownerId, file, opts);
+  if (valid.length === 0 && updates.length === 0) {
+    throw new ServiceError("Nothing to import — every item in the file already matches your inventory", 400, { ...report });
+  }
   if (report.invalidRows > 0) {
     throw new ServiceError(
       `Nothing was imported — ${report.invalidRows} row(s) have errors. Fix them and upload again.`,
@@ -307,6 +392,14 @@ export const importBulkItems = async (actor: Actor, file: Express.Multer.File | 
   const actorId = Number(actor.userId);
   const created = await sequelize.transaction(async (transaction) => {
     // Saved exactly like the Inventory page's "Add item" (addSubCategory).
+    // Update mode: existing items — fields first, then stock through the same
+    // path as the Inventory form (stock ledger row for every change).
+    for (const u of updates) {
+      if (Object.keys(u.changes).length) await SubCategory.update(u.changes as any, { where: { id: u.id }, transaction });
+      if (u.stock) await applyStockInput(u.id, u.stock, actor, transaction);
+    }
+    if (valid.length === 0) return [] as any[];
+
     const rows: any[] = await SubCategory.bulkCreate(
       valid.map((v) => ({
         sub_category_name: v.name,
@@ -350,7 +443,82 @@ export const importBulkItems = async (actor: Actor, file: Express.Multer.File | 
 
   return {
     created: created.length,
+    updated: updates.length,
+    unchanged: report.unchangedRows,
     withStock: valid.filter((v) => v.trackStock).length,
-    categories: Array.from(new Set(valid.map((v) => v.categoryName))),
+    categories: Array.from(new Set([...valid.map((v) => v.categoryName), ...updates.map((u) => u.categoryName)])),
+  };
+};
+
+// ── Export ────────────────────────────────────────────────────────────────
+// GET /admin/inventory/items/export?format=csv|xlsx&categoryId=
+// Every item of the caller's inventory (optionally one category), in the
+// same columns as the upload template. Re-uploading the file adds only new
+// item names — existing ones are reported as "already exists".
+export const EXPORT_COLUMNS = [
+  "Category", "Item Name", "Amount", "GST %", "Unit", "HSN / SAC",
+  "Base Unit", "Secondary Unit", "Track Stock", "Stock",
+  "GST Editable", "Price Editable", "Discount Editable",
+];
+
+export const exportItems = async (actor: Actor, query: any) => {
+  if (!["admin", "user"].includes(actor.role)) {
+    throw new ServiceError("Only an admin or the company owner can export inventory items", 403);
+  }
+  const ownerId = await resolveInventoryOwnerId(Number(actor.userId), actor.role);
+  const format = String(query?.format || "xlsx").toLowerCase();
+  if (!["csv", "xlsx"].includes(format)) throw new ServiceError("format must be csv or xlsx");
+
+  const where: any = { adminId: ownerId };
+  if (query?.categoryId !== undefined && query.categoryId !== "") {
+    const id = Number(query.categoryId);
+    if (!Number.isInteger(id) || id <= 0) throw new ServiceError("categoryId must be a number");
+    where.id = id;
+  }
+  const categories: any[] = await Category.findAll({ where, attributes: ["id", "category_name"], order: [["category_name", "ASC"]] });
+  if (where.id && categories.length === 0) throw new ServiceError("Category not found in your inventory", 404);
+
+  const nameOf = new Map(categories.map((c) => [Number(c.id), String(c.category_name || "")]));
+  const items: any[] = categories.length
+    ? await SubCategory.findAll({
+        where: { CategoryId: { [Op.in]: categories.map((c) => c.id) } },
+        order: [["sub_category_name", "ASC"]],
+      })
+    : [];
+
+  const yn = (v: any) => (v ? "Yes" : "No");
+  const num = (v: any) => (v === null || v === undefined || v === "" ? "" : Number(v));
+  const rows = items
+    .map((s: any) => [
+      nameOf.get(Number(s.CategoryId)) || "",
+      s.sub_category_name || "",
+      num(s.amount),
+      num(s.gst ?? s.text),
+      s.unit || "",
+      s.hsnCode || "",
+      s.baseUnit || "",
+      s.secondaryUnit || "",
+      yn(s.trackStock),
+      s.trackStock ? num(s.stockQuantity) : "",
+      yn(s.gstedit),
+      yn(s.totaledit),
+      yn(s.discountedit),
+    ])
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0])) || String(a[1]).localeCompare(String(b[1])));
+
+  const sheet = XLSX.utils.aoa_to_sheet([EXPORT_COLUMNS, ...rows]);
+  const stamp = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+  const base = `inventory-items-${stamp}`;
+  if (format === "csv") {
+    return { filename: `${base}.csv`, contentType: "text/csv; charset=utf-8", body: Buffer.from("﻿" + XLSX.utils.sheet_to_csv(sheet), "utf8"), count: rows.length };
+  }
+  sheet["!cols"] = EXPORT_COLUMNS.map((h, i) => ({ wch: i === 1 ? 32 : Math.max(10, h.length + 2) }));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, sheet, "Items");
+  return {
+    filename: `${base}.xlsx`,
+    contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    body: XLSX.write(wb, { type: "buffer", bookType: "xlsx" }) as Buffer,
+    count: rows.length,
   };
 };

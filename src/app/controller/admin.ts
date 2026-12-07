@@ -1579,7 +1579,10 @@ export const BulkUploads = async (
             // or on an earlier row of this same file. A row with neither
             // can't collide with anything, so it's always treated as new.
             const email = ClientService.normalizeEmail(r.email);
-            const mobile = ClientService.normalizeMobile(r.mobile)?.replace(/\D/g, "") || null;
+            // India only for now: store the 10-digit number + "+91".
+            const mobile = ClientService.normalizeIndianMobile(r.mobile);
+            r.mobile = mobile;
+            r.countryCode = ClientService.DEFAULT_COUNTRY_CODE;
             const seenInFile = (email && seenEmails.has(email)) || (mobile && seenMobiles.has(mobile));
             const exists = seenInFile
               || (await ClientService.findDuplicateFields(companyOwnerIds, email, mobile)).length > 0;
@@ -3247,8 +3250,8 @@ export const createClient = async (
   // blocked every other company's) and racy (two simultaneous requests
   // could both pass it) — see createClient there.
   try {
-    await ClientService.createClient(ClientController.actorOf(req), req.body);
-    createSuccess(res, "Client created successfully");
+    const client = await ClientService.createClient(ClientController.actorOf(req), req.body);
+    createSuccess(res, "Client created successfully", client);
   } catch (error) {
     badRequest(
       res,
@@ -4730,10 +4733,16 @@ export const getClient = async (req: Request, res: Response): Promise<void> => {
     // caller ever created, so an owner/multi-company admin saw every
     // company's clients regardless of the company they were acting in —
     // now the same company-scoped team getClientDetails already uses.
-    const teamUserIds: number[] = await getClientTeamIds(
-      Number(userData.userId),
-      userData.companyId ? Number(userData.companyId) : null
-    );
+    // ?mine=1 — only clients the caller added themselves (the manager's
+    // client picker on sale orders / proforma invoices). Admins keep the
+    // whole team's clients.
+    const mineOnly = String(req.query.mine ?? "") === "1" || String(req.query.mine ?? "") === "true";
+    const teamUserIds: number[] = mineOnly
+      ? [Number(userData.userId)]
+      : await getClientTeamIds(
+          Number(userData.userId),
+          userData.companyId ? Number(userData.companyId) : null
+        );
 
     // ✅ Where condition
     const obj: any = {
