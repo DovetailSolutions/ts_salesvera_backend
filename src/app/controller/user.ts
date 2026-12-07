@@ -3963,6 +3963,10 @@ export const createClient = async (
   return AdminController.createClient(req, res);
 };
 
+// App password reset: /api/verify-otp stores "verified:<otp>" in users.otp
+// for this long; /api/reset-password accepts only that (or the OTP itself).
+const VERIFIED_OTP_PREFIX = "verified:";
+const RESET_WINDOW_MS = 10 * 60 * 1000;
 
 export const forgotPassword = async (
   req: Request,
@@ -3992,7 +3996,7 @@ export const forgotPassword = async (
     createSuccess(res, "OTP sent to your email");
 
     // Send email in background (no await required)
-    forgotpassword("Password Reset OTP", otp, user.email);
+    forgotpassword("Password Reset OTP", otp, user.email, user.otpExpiry);
   } catch (error) {
     const errorMessage =
       error instanceof Error ? error.message : "Something went wrong";
@@ -4030,9 +4034,12 @@ export const verifyOtp = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    // OTP verified → clear OTP fields
-    user.otp = null;
-    user.otpExpiry = null;
+    // OTP verified → mark it verified (not cleared): POST /api/reset-password
+    // only works after this, within RESET_WINDOW_MS, and then consumes it.
+    // Clearing it here left reset-password with nothing to check, so it
+    // changed any account's password from just an e-mail address.
+    user.otp = `${VERIFIED_OTP_PREFIX}${otp}`;
+    user.otpExpiry = new Date(Date.now() + RESET_WINDOW_MS);
     await user.save();
 
     createSuccess(res, "OTP verified successfully");
@@ -4049,35 +4056,38 @@ export const changePassword = async (
   res: Response
 ): Promise<void> => {
   try {
-    const { email, newPassword, tenantId } = req.body || {};
+    const { email, newPassword, tenantId, otp } = req.body || {};
 
     if (!email || !newPassword) {
       badRequest(res, "Email and new password are required");
       return;
     }
 
-    // ✅ Hash password
-    const hashedPassword = await bcrypt.hash(newPassword, 10);
-
+    // FIX: this used to set the password of EVERY account with that e-mail
+    // from just { email, newPassword } — no OTP at all — so anyone could take
+    // over any account. Now it needs proof of the OTP: either the OTP itself
+    // in the body, or a successful /api/verify-otp for this account in the
+    // last RESET_WINDOW_MS (what the current app does). Single use.
     const loginTenantId = tenantId ? Number(tenantId) : null;
-    const whereClause: any = { email };
-    if (loginTenantId) whereClause.tenantId = loginTenantId;
-
-    const [updatedRows] = await User.update(
-      {
-        password: hashedPassword,
-        otp: null,
-        otpExpiry: null,
-      },
-      {
-        where: whereClause,
-      }
-    );
-
-    if (updatedRows === 0) {
-      badRequest(res, "User not found");
+    const user: any = await Middleware.FindByEmailInTenant(User, email, loginTenantId);
+    const saved = String(user?.otp ?? "");
+    const unexpired = !!user?.otpExpiry && new Date(user.otpExpiry) >= new Date();
+    const proven = otp
+      ? saved === String(otp) || saved === `${VERIFIED_OTP_PREFIX}${otp}`
+      : saved.startsWith(VERIFIED_OTP_PREFIX);
+    if (!user || !saved || !proven) {
+      badRequest(res, otp ? "Invalid OTP" : "Please verify the OTP sent to your email first");
       return;
     }
+    if (!unexpired) {
+      badRequest(res, "OTP has expired");
+      return;
+    }
+
+    user.set("password", newPassword); // hashed by the model's beforeUpdate hook
+    user.otp = null;
+    user.otpExpiry = null;
+    await user.save();
 
     createSuccess(res, "Password changed successfully");
   } catch (error) {

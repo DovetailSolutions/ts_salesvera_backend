@@ -854,7 +854,7 @@ export const forgotPassword = async (body: any) => {
   user.otpExpiry = new Date(Date.now() + 10 * 60 * 1000);
   await user.save();
 
-  forgotpassword("Password Reset OTP", otp, user.email);
+  forgotpassword("Password Reset OTP", otp, user.email, user.otpExpiry);
 };
 
 export const verifyOtp = async (body: any) => {

@@ -38,7 +38,31 @@ const MAX_BATCH = 500;
 
 // Same rules the web form (CreateClientModal.jsx) has always enforced.
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const MOBILE_RE = /^\d{10,15}$/;
+
+// Client mobile numbers: only India (+91) for now. `mobile` stores the
+// 10-digit national number, `countryCode` the dialling code.
+export const DEFAULT_COUNTRY_CODE = "+91";
+const SUPPORTED_COUNTRY_CODES = ["+91"];
+const INDIA_MOBILE_RE = /^[6-9]\d{9}$/;
+
+export const normalizeCountryCode = (value: unknown): string => {
+  const s = String(value ?? "").trim().replace(/[^\d+]/g, "");
+  if (!s) return DEFAULT_COUNTRY_CODE;
+  const code = s.startsWith("+") ? s : `+${s}`;
+  if (!SUPPORTED_COUNTRY_CODES.includes(code)) {
+    throw new ServiceError("Only India (+91) mobile numbers are supported right now", 400, { field: "countryCode" });
+  }
+  return code;
+};
+
+/** "+91 98765 43210", "919876543210", "09876543210" → "9876543210" (India). */
+export const normalizeIndianMobile = (value: unknown): string | null => {
+  let d = String(value ?? "").replace(/\D/g, "");
+  if (!d) return null;
+  if (d.length === 12 && d.startsWith("91")) d = d.slice(2);
+  else if (d.length === 11 && d.startsWith("0")) d = d.slice(1);
+  return d;
+};
 
 // Emails compare case-insensitively; blank means "not provided".
 export const normalizeEmail = (value: unknown): string | null => {
@@ -111,16 +135,17 @@ export const findDuplicateFields = async (
 
   const matches: string[] = [];
   if (email) matches.push(`LOWER(TRIM("email")) = :email`);
-  if (mobile) matches.push(`REGEXP_REPLACE("mobile", '[^0-9]', '', 'g') = :mobile`);
+  // Last 10 digits, so "9876543210" also matches an older "919876543210".
+  if (mobile) matches.push(`RIGHT(REGEXP_REPLACE("mobile", '[^0-9]', '', 'g'), 10) = :mobile`);
   const ownerFilter = ownerIds ? `"user_id" IN (:ownerIds) AND ` : "";
 
   const [row]: any[] = await sequelize.query(
     `SELECT
        BOOL_OR(${email ? `LOWER(TRIM("email")) = :email` : "false"}) AS "emailTaken",
-       BOOL_OR(${mobile ? `REGEXP_REPLACE("mobile", '[^0-9]', '', 'g') = :mobile` : "false"}) AS "mobileTaken"
+       BOOL_OR(${mobile ? `RIGHT(REGEXP_REPLACE("mobile", '[^0-9]', '', 'g'), 10) = :mobile` : "false"}) AS "mobileTaken"
      FROM "meeting_users"
      WHERE ${ownerFilter}(${matches.join(" OR ")})`,
-    { replacements: { email, mobile: mobile?.replace(/\D/g, "") ?? null, ownerIds }, type: QueryTypes.SELECT, transaction }
+    { replacements: { email, mobile: mobile ? mobile.replace(/\D/g, "").slice(-10) : null, ownerIds }, type: QueryTypes.SELECT, transaction }
   );
 
   const fields: DuplicateField[] = [];
@@ -143,7 +168,8 @@ const trimmed = (value: unknown) => (typeof value === "string" ? value.trim() : 
 // Backs both POST /admin/create-client (web) and POST /api/create-client
 // (mobile). Required fields, their error message, defaults and the owner
 // (always the caller) are unchanged from the original controllers.
-export const createClient = async (actor: Actor, body: any): Promise<void> => {
+// Returns the new client (so a sale order / proforma form can select it).
+export const createClient = async (actor: Actor, body: any): Promise<any> => {
   const { panNumber, status, customerType, city, pincode, address, gstNumber } = body || {};
   const name = trimmed(body?.name);
   const state = trimmed(body?.state);
@@ -155,12 +181,13 @@ export const createClient = async (actor: Actor, body: any): Promise<void> => {
   }
 
   const email = normalizeEmail(body?.email);
-  const mobile = normalizeMobile(body?.mobile);
+  const countryCode = normalizeCountryCode(body?.countryCode);
+  const mobile = normalizeIndianMobile(body?.mobile);
   if (email && (!EMAIL_RE.test(email) || email.length > 255)) {
     throw new ServiceError("Please enter a valid email address", 400, { field: "email" });
   }
-  if (mobile && !MOBILE_RE.test(mobile)) {
-    throw new ServiceError("Please enter a valid mobile number (10–15 digits)", 400, { field: "mobile" });
+  if (mobile && !INDIA_MOBILE_RE.test(mobile)) {
+    throw new ServiceError("Please enter a valid 10-digit Indian mobile number", 400, { field: "mobile" });
   }
 
   let ownerIds: number[] | null = null;
@@ -171,7 +198,7 @@ export const createClient = async (actor: Actor, body: any): Promise<void> => {
   }
   const scopeKey = actor.companyId ?? "global";
 
-  await sequelize.transaction(async (transaction) => {
+  return sequelize.transaction(async (transaction) => {
     await lockKeys(
       [
         ...(email ? [`client:${scopeKey}:email:${email}`] : []),
@@ -185,11 +212,12 @@ export const createClient = async (actor: Actor, body: any): Promise<void> => {
       throw new ServiceError(duplicateMessage(duplicates), 400, { duplicateFields: duplicates });
     }
 
-    await MeetingUser.create(
+    const created: any = await MeetingUser.create(
       {
         name,
         email,
         mobile,
+        countryCode,
         userId: actor.userId,
         companyName,
         customerType: customerType || "new",
@@ -204,6 +232,7 @@ export const createClient = async (actor: Actor, body: any): Promise<void> => {
       },
       { transaction }
     );
+    return created.get({ plain: true });
   });
 };
 

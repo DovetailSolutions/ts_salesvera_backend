@@ -663,6 +663,8 @@ const ensureColumns = async (sequelize: Sequelize) => {
       tableName: "meeting_users",
       columns: [
         { name: "tally_guid", type: "VARCHAR(255)" },
+        // Client mobile dialling code; existing clients are Indian (+91).
+        { name: "country_code", type: "VARCHAR(8) DEFAULT '+91'" },
       ],
     },
     {

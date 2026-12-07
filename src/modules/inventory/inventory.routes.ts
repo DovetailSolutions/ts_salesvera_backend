@@ -14,5 +14,7 @@ const inventoryManagers = [tokenCheck, authorizeRoles("admin", "user")];
 
 router.post("/inventory/items/bulk/validate", ...inventoryManagers, handleInventoryFileUpload, InventoryController.validateBulkItems);
 router.post("/inventory/items/bulk/import", ...inventoryManagers, handleInventoryFileUpload, InventoryController.importBulkItems);
+// Download every item (optional ?categoryId=) as .xlsx or .csv (?format=).
+router.get("/inventory/items/export", ...inventoryManagers, InventoryController.exportItems);
 
 export default router;
