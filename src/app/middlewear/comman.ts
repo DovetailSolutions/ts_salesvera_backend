@@ -31,18 +31,26 @@ export const FindByEmail = async (model:any, email: string) => {
   }
 };
 
-// Tenant-scoped email lookup — same email can exist in different tenant trees
+// "  Neha@Example.com " → "neha@example.com": spaces anywhere are typing
+// mistakes and e-mail addresses are case-insensitive.
+export const normalizeLoginEmail = (email: unknown): string =>
+  String(email ?? "").replace(/\s+/g, "").toLowerCase();
+
+// Tenant-scoped email lookup — same email can exist in different tenant trees.
+// Matches case-insensitively and ignores spaces (login, forgot password and
+// the registration duplicate checks all go through here).
 export const FindByEmailInTenant = async (
   model: any,
   email: string,
   tenantId: number | null
 ): Promise<any> => {
   try {
+    const emailMatch = Sequelize.where(Sequelize.fn("lower", Sequelize.col("email")), normalizeLoginEmail(email));
     if (tenantId === null || tenantId === undefined) {
       // super_admin / user (tenant root) — global uniqueness
-      return await model.findOne({ where: { email } });
+      return await model.findOne({ where: emailMatch });
     }
-    return await model.findOne({ where: { email, tenantId } });
+    return await model.findOne({ where: { [Op.and]: [emailMatch, { tenantId }] } });
   } catch (error) {
     console.error("Error in FindByEmailInTenant:", error);
     throw error;
