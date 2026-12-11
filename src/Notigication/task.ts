@@ -6,6 +6,15 @@ import { sendNotification } from "../config/notificationService";
 import { NotificationType } from "../app/model/Notification";
 import { getDirectCreator, getCompanyScopedChildUserIds, collectUserCompanyIds } from "../modules/shared/userHierarchy";
 import { getISTDateString } from "../modules/shared/dateUtils";
+import { reassignTask, getReassignCandidates, historyUserLabels } from "../modules/task/taskReassign.service";
+
+// Live board updates from outside a socket handler (REST reassign).
+let taskIo: Server | null = null;
+export const emitTaskUpdated = (companyId: number, payload: any, userIds: (number | null | undefined)[] = []) => {
+  if (!taskIo) return;
+  taskIo.to(`task:company:${companyId}`).emit("taskUpdated", payload);
+  for (const id of new Set(userIds.filter(Boolean).map(Number))) taskIo.to(`task:user:${id}`).emit("taskUpdated", payload);
+};
 
 const loadUserPermissionsFromDB = async (userId: number): Promise<string[]> => {
   const userPerms = await UserPermission.findAll({
@@ -78,9 +87,20 @@ const logHistory = async (
   }
 };
 
+// History rows + readable names for "assignedTo" user ids.
+const withLabels = (h: any, labels: Record<string, string>) => {
+  const j = typeof h?.toJSON === "function" ? h.toJSON() : h;
+  if (j.field === "assignedTo") {
+    if (j.oldValue && labels[j.oldValue]) j.oldLabel = labels[j.oldValue];
+    if (j.newValue && labels[j.newValue]) j.newLabel = labels[j.newValue];
+  }
+  return j;
+};
+
 // ─── Registers all task socket events on the SAME main io namespace ──────────
 // chat.ts already sets socket.data.user via io.use() middleware, so auth is shared.
 export const initTaskSocket = (io: Server): void => {
+  taskIo = io;
   io.on("connection", (socket) => {
     const user = socket.data?.user;
     if (!user) return; // unauthenticated — chat middleware already rejected it
@@ -485,7 +505,8 @@ export const initTaskSocket = (io: Server): void => {
             order: [["createdAt", "ASC"]],
           });
 
-          return socket.emit("taskHistory", { success: true, taskId: Number(id), data: history });
+          const labels = await historyUserLabels(history);
+          return socket.emit("taskHistory", { success: true, taskId: Number(id), data: history.map((h: any) => withLabels(h, labels)) });
         }
 
         // Global mode — company-wide (or own-tasks-only for employee),
@@ -507,16 +528,44 @@ export const initTaskSocket = (io: Server): void => {
           offset,
         });
 
+        const labels = await historyUserLabels(rows);
         socket.emit("taskHistory", {
           success: true,
           total: count,
           totalPages: Math.ceil(count / limitNum),
           currentPage: pageNum,
-          data: rows,
+          data: rows.map((h: any) => withLabels(h, labels)),
         });
       } catch (err) {
         console.error("getTaskHistory socket error:", err);
         socket.emit("taskError", { message: "Internal server error" });
+      }
+    });
+
+    // ── REASSIGN TASK ────────────────────────────────────────────────────────
+    // client emits: getReassignCandidates  {}                       → "reassignCandidates" { data: users[] }
+    // client emits: reassignTask  { id, assignedTo, reason? }         → "taskReassigned" { task } (+ taskUpdated broadcast)
+    // Admin / owner, manager and employee (employee: own tasks only) —
+    // rules in modules/task/taskReassign.service.ts.
+    socket.on("getReassignCandidates", async () => {
+      try {
+        const data = await getReassignCandidates({ userId: uid, role, companyId: companyId ? Number(companyId) : null });
+        socket.emit("reassignCandidates", { success: true, data });
+      } catch (err: any) {
+        socket.emit("taskError", { message: err?.message || "Couldn't load people" });
+      }
+    });
+
+    socket.on("reassignTask", async ({ id, assignedTo, reason } = {} as any) => {
+      if (!await hasPermission(uid, companyId, role, "update")) {
+        return socket.emit("taskError", { message: "Forbidden — you do not have task:update permission" });
+      }
+      try {
+        const r = await reassignTask({ userId: uid, role, companyId: companyId ? Number(companyId) : null }, Number(id), assignedTo, reason);
+        emitTaskUpdated(r.companyId, r.task, [r.task.assignedTo, r.previousAssignee]);
+        socket.emit("taskReassigned", { success: true, task: r.task });
+      } catch (err: any) {
+        socket.emit("taskError", { message: err?.message || "Couldn't reassign the task" });
       }
     });
 

@@ -18,6 +18,7 @@ import adminRouter from "./app/router/admin";
 import UserRouter from "./app/router/user";
 import permissionRouter from "./app/router/permission";
 import taskRouter from "./app/router/task";
+import taskReassignRoutes from "./modules/task/taskReassign.routes";
 import bulkSyncRouter from "./app/router/bulkSync";
 import holidayRoutes from "./modules/holiday/holiday.routes";
 import branchRoutes from "./modules/branch/branch.routes";
@@ -127,6 +128,9 @@ app.use("/uploads", express.static(path.join(__dirname, "../uploads")));
 app.use("/admin", adminRouter);
 app.use("/api", UserRouter);
 app.use("/admin/permissions", permissionRouter);
+// Task reassignment (all roles) — before taskRouter, whose "/:id" would match these paths.
+app.use("/admin/task", taskReassignRoutes);
+app.use("/api/task", taskReassignRoutes);
 app.use("/admin/task", taskRouter);
 app.use("/admin/bulk", bulkSyncRouter);
 // Modular backend architecture — extracted domains mount here, same URL
