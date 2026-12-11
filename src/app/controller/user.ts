@@ -1,3 +1,4 @@
+import { notifyLeaveRequested } from "../../modules/leave/leaveNotify";
 import * as PasswordOtp from "../../modules/passwordOtp/passwordOtp.service";
 import { Op, fn, col, where, cast, literal } from "sequelize";
 import { assertCancelAllowedForCompany, orderCompanyOf } from "../../modules/saleOrder/saleOrderCancel.service";
@@ -1697,7 +1698,7 @@ export const Logout = async (req: Request, res: Response): Promise<void> => {
     // caller's own devices — a real logout always passes its own deviceId,
     // so nothing legitimate changes.
     await Device.destroy({ where: { deviceId, userId: Number(userData.userId) } });
-    createSuccess(res, "logout sussfully");
+    createSuccess(res, "Logged out successfully");
   } catch (error) {
     const errorMessage =
       error instanceof Error ? error.message : "Something went wrong";
@@ -1965,6 +1966,8 @@ export const requestLeave = async (
     // Attendance is NOT inserted while pending.
     // Both occur atomically upon approval.
 
+    // Tell the employee's manager(s) and the company admins.
+    notifyLeaveRequested(leave, Number(finalUserId), (userData as any)?.companyId ? Number((userData as any).companyId) : null);
     createSuccess(res, "Leave requested successfully", leave);
   } catch (error: any) {
     badRequest(res, error?.message || "Something went wrong");

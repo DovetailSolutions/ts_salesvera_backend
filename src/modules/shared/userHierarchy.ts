@@ -1,5 +1,5 @@
-import { Op } from "sequelize";
-import { User, Company, CompanyManager, CompanyAdmin, Branch, UserBranch } from "../../config/dbConnection";
+import { Op, QueryTypes } from "sequelize";
+import { sequelize, User, Company, CompanyManager, CompanyAdmin, Branch, UserBranch } from "../../config/dbConnection";
 
 type UserWithChildren = any & {
   createdUsers?: UserWithChildren[];
@@ -479,4 +479,25 @@ export const getCompanyAdminIds = async (companyId: number | null | undefined): 
   });
   junctionAdmins.forEach((a: any) => ids.add(Number(a.adminId)));
   return Array.from(ids);
+};
+
+// Active managers above a user in the reporting chain (UserCreators),
+// walking up through managers and stopping at an admin / owner. The people
+// who approve that user's requests (leave, device change) along with the
+// company admins (getCompanyAdminIds).
+export const getManagersAbove = async (userId: number): Promise<number[]> => {
+  const rows: any[] = await sequelize.query(
+    `WITH RECURSIVE chain AS (
+       SELECT uc.created_by_user_id AS up, 1 AS depth FROM "UserCreators" uc WHERE uc.user_id = :userId
+       UNION ALL
+       SELECT uc.created_by_user_id, c.depth + 1
+         FROM chain c
+         JOIN users u ON u.id = c.up AND u.role NOT IN ('admin', 'user', 'super_admin')
+         JOIN "UserCreators" uc ON uc.user_id = c.up
+        WHERE c.depth < 8
+     )
+     SELECT DISTINCT c.up AS id FROM chain c JOIN users u ON u.id = c.up WHERE u.role = 'manager' AND u.status = 'active'`,
+    { replacements: { userId }, type: QueryTypes.SELECT }
+  );
+  return rows.map((r) => Number(r.id));
 };

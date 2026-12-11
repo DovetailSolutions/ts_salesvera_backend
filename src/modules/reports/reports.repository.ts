@@ -1,5 +1,5 @@
 import { Op } from "sequelize";
-import { User, Attendance, Leave, Meeting, CompanyLeave, Task, Expense, Quotations, Invoices } from "../../config/dbConnection";
+import { User, Attendance, Leave, Meeting, MeetingCompany, CompanyLeave, Task, Expense, Quotations, Invoices } from "../../config/dbConnection";
 
 // ============================================================
 // Reports repository — raw record fetches for the Download Reports
@@ -17,7 +17,7 @@ import { User, Attendance, Leave, Meeting, CompanyLeave, Task, Expense, Quotatio
 export const findScopedEmployees = (employeeIds: number[]) =>
   User.findAll({
     where: { id: { [Op.in]: employeeIds } },
-    attributes: ["id", "employeeCode", "firstName", "lastName", "email", "role"],
+    attributes: ["id", "employeeCode", "firstName", "lastName", "email", "role", "shiftId"],
     order: [["role", "ASC"], ["firstName", "ASC"]],
   });
 
@@ -51,6 +51,8 @@ export const findScopedMeetings = (employeeIds: number[], fromDate: Date, toDate
       userId: { [Op.in]: employeeIds },
       scheduledTime: { [Op.between]: [fromDate, toDate] },
     },
+    // The client met — for the module-wise Excel report (extra fields only).
+    include: [{ model: MeetingCompany, attributes: ["id", "companyName", "personName", "mobileNumber"], required: false }],
     order: [["userId", "ASC"], ["scheduledTime", "ASC"]],
   });
 

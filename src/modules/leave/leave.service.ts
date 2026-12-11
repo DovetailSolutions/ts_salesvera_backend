@@ -1,3 +1,4 @@
+import { notifyLeaveRequested, notifyLeaveDecision, notifyLeaveCancelled, notifyLeaveBalanceAssigned } from "./leaveNotify";
 import { User, CompanyLeave, Leave, Attendance, EmployeeLeaveTypeBalance, Shift, sequelize } from "../../config/dbConnection";
 import { dropFellowAdmins, dropDeletedUserIds } from "../shared/userHierarchy";
 import { Op, QueryTypes } from "sequelize";
@@ -341,6 +342,7 @@ export const createLeaveRequest = async (loggedInId: number, callerCompanyId: nu
     chargedDays,
   });
 
+  notifyLeaveRequested(leave, loggedInId, callerCompanyId);
   return leave;
 };
 
@@ -373,7 +375,7 @@ export const approveLeave = async (loggedInId: number, callerCompanyId: number |
     }
   }
 
-  return await sequelize.transaction(async (t) => {
+  const decided = await sequelize.transaction(async (t) => {
     const leave: any = await Leave.findOne({
       where: { id: leaveID, employee_id },
       transaction: t,
@@ -510,6 +512,9 @@ export const approveLeave = async (loggedInId: number, callerCompanyId: number |
 
     return leave;
   });
+  // Tell the employee (after the transaction has committed).
+  notifyLeaveDecision(decided, loggedInId);
+  return decided;
 };
 
 // Formats one employee's dynamic per-type balances against the FULL list of
@@ -665,6 +670,7 @@ export const assignLeaveBalance = async (loggedInId: number, callerCompanyId: nu
     results.push({ employeeId: empId, year: targetYear, balances: formatDynamicBalances(leaveTypes, allBalances) });
   }
 
+  notifyLeaveBalanceAssigned(employeeIds, loggedInId, targetYear);
   return Array.isArray(employeeId) ? results : results[0];
 };
 
@@ -903,6 +909,7 @@ export const cancelLeaveAndMarkPresent = async (loggedInId: number, callerCompan
     record = await LeaveRepo.createPresentAttendance(employeeId, attendanceDate, punchInTime);
   }
 
+  notifyLeaveCancelled(leave, loggedInId, attendanceDate);
   return { leave, attendance: record };
 };
 
