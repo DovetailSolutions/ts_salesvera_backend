@@ -4,7 +4,7 @@ import { tokenCheck } from "../../config/jwtVerify";
 import { authorizeRoles } from "../../app/middlewear/rbac";
 import { createSuccess } from "../../app/middlewear/errorMessage";
 import { handleServiceError } from "../shared/handleServiceError";
-import { setUserStatus } from "./userStatus.service";
+import { setUserStatus, softDeleteUser, restoreUser } from "./userStatus.service";
 
 // ============================================================
 // PATCH /admin/users/:userId/status   { status: "active" | "deActive" }
@@ -38,5 +38,21 @@ router.patch(
     }
   }
 );
+
+// Owner only: soft delete (status "delete") and restore an employee / manager.
+const ownerRoute = (fn: typeof softDeleteUser, message: string) => async (req: Request, res: Response) => {
+  try {
+    const u = req.userData as JwtPayload;
+    const result = await fn(
+      { userId: Number((u as any).userId), role: String((u as any).role), companyId: (u as any).companyId ? Number((u as any).companyId) : null },
+      Number(req.params.userId)
+    );
+    createSuccess(res, `${result.name} ${message}`, result);
+  } catch (error) {
+    handleServiceError(res, error);
+  }
+};
+router.patch("/users/:userId/soft-delete", tokenCheck, authorizeRoles("user"), ownerRoute(softDeleteUser, "has been deleted"));
+router.patch("/users/:userId/restore", tokenCheck, authorizeRoles("user"), ownerRoute(restoreUser as any, "has been restored"));
 
 export default router;

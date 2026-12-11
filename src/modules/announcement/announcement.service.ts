@@ -1,3 +1,4 @@
+import { withISTTimes } from "../shared/istTime";
 import { Op } from "sequelize";
 import { User } from "../../config/dbConnection";
 import { ServiceError } from "../shared/serviceError";
@@ -213,7 +214,7 @@ const deliverAnnouncement = async (
       id: announcementId,
       title,
       message,
-      createdAt: new Date().toISOString(),
+      ...withISTTimes({ createdAt: new Date() }),
     });
   } catch (err) {
     console.error("announcement delivery error:", err);

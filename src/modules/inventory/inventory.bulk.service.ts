@@ -475,16 +475,26 @@ export const exportItems = async (actor: Actor, query: any) => {
     if (!Number.isInteger(id) || id <= 0) throw new ServiceError("categoryId must be a number");
     where.id = id;
   }
+  // ?subCategoryId= — export one single item (it must belong to this inventory).
+  let subCategoryId: number | null = null;
+  if (query?.subCategoryId !== undefined && query.subCategoryId !== "") {
+    subCategoryId = Number(query.subCategoryId);
+    if (!Number.isInteger(subCategoryId) || subCategoryId <= 0) throw new ServiceError("subCategoryId must be a number");
+  }
   const categories: any[] = await Category.findAll({ where, attributes: ["id", "category_name"], order: [["category_name", "ASC"]] });
   if (where.id && categories.length === 0) throw new ServiceError("Category not found in your inventory", 404);
 
   const nameOf = new Map(categories.map((c) => [Number(c.id), String(c.category_name || "")]));
   const items: any[] = categories.length
     ? await SubCategory.findAll({
-        where: { CategoryId: { [Op.in]: categories.map((c) => c.id) } },
+        where: {
+          CategoryId: { [Op.in]: categories.map((c) => c.id) },
+          ...(subCategoryId ? { id: subCategoryId } : {}),
+        },
         order: [["sub_category_name", "ASC"]],
       })
     : [];
+  if (subCategoryId && items.length === 0) throw new ServiceError("Item not found in your inventory", 404);
 
   const yn = (v: any) => (v ? "Yes" : "No");
   const num = (v: any) => (v === null || v === undefined || v === "" ? "" : Number(v));
@@ -508,7 +518,13 @@ export const exportItems = async (actor: Actor, query: any) => {
 
   const sheet = XLSX.utils.aoa_to_sheet([EXPORT_COLUMNS, ...rows]);
   const stamp = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
-  const base = `inventory-items-${stamp}`;
+  // File name says what's inside: one item, one category, or everything.
+  const slug = (s: string) => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "item";
+  const base = subCategoryId
+    ? `inventory-item-${slug(items[0]?.sub_category_name)}-${stamp}`
+    : where.id
+      ? `inventory-${slug(categories[0]?.category_name)}-${stamp}`
+      : `inventory-items-${stamp}`;
   if (format === "csv") {
     return { filename: `${base}.csv`, contentType: "text/csv; charset=utf-8", body: Buffer.from("﻿" + XLSX.utils.sheet_to_csv(sheet), "utf8"), count: rows.length };
   }

@@ -5,6 +5,21 @@ type UserWithChildren = any & {
   createdUsers?: UserWithChildren[];
 };
 
+// Drops users the owner deleted (status "delete") from a team id list — for
+// people lists (headcount, attendance, leave, expenses). Business records
+// (sale orders, invoices) keep using the full list so past sales stay.
+export async function dropDeletedUserIds(ids: number[]): Promise<number[]> {
+  if (!Array.isArray(ids) || ids.length === 0) return ids;
+  const deleted = (await User.findAll({
+    where: { id: { [Op.in]: ids.map(Number) }, status: "delete" },
+    attributes: ["id"],
+    raw: true,
+  })) as any[];
+  if (!deleted.length) return ids;
+  const drop = new Set(deleted.map((r) => Number(r.id)));
+  return ids.filter((id) => !drop.has(Number(id)));
+}
+
 // An admin never sees or manages another admin of the company — only the
 // owner ("user") and super_admin do. People/HR lists and user-edit checks
 // pass their team ids through this; for any caller who isn't an admin the

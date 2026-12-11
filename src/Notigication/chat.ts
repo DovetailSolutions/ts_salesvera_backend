@@ -980,6 +980,8 @@ export const initChatSocket = (io: Server) => {
               [Op.in]: validUserIds,
               [Op.ne]: userId, // ❌ exclude logged-in user
             },
+            // Employees the owner deleted are not chat contacts any more.
+            status: { [Op.ne]: "delete" },
             // The platform super admin is not part of any company's team —
             // never list them in a company user's chat contacts.
             ...(userRole !== "super_admin" ? { role: { [Op.ne]: "super_admin" } } : {}),

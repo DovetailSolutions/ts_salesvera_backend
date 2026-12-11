@@ -523,13 +523,17 @@ export const initTaskSocket = (io: Server): void => {
     // ── DELETE TASK ──────────────────────────────────────────────────────────
     // client emits: deleteTask  { id }
     socket.on("deleteTask", async ({ id }) => {
+      // Admins, managers and employees never delete tasks, whatever permissions
+      // they were granted — only the owner / super_admin.
+      if (!["super_admin", "user"].includes(String(role))) {
+        return socket.emit("taskError", { message: "Only the company owner can delete tasks" });
+      }
       if (!await hasPermission(uid, companyId, role, "delete")) {
         return socket.emit("taskError", { message: "Forbidden — you do not have task:delete permission" });
       }
 
       try {
         const where: any = { id, companyId: Number(companyId) };
-        if (role === "manager") where.assignedBy = uid;
 
         const task = await Task.findOne({ where });
         if (!task) return socket.emit("taskError", { message: "Task not found" });

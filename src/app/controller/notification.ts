@@ -1,3 +1,4 @@
+import { withISTTimes } from "../../modules/shared/istTime";
 import { Request, Response } from "express";
 import { Notification } from "../../config/dbConnection";
 import { Op } from "sequelize";
@@ -34,7 +35,7 @@ export const getNotifications = async (req: Request, res: Response): Promise<voi
       unreadCount: unreadOnly
         ? count
         : await Notification.count({ where: { receiverId: userId, isRead: false } }),
-      data: rows,
+      data: withISTTimes(rows),
     });
   } catch (error) {
     console.error("getNotifications error:", error);

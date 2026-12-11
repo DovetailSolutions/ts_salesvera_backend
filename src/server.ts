@@ -47,6 +47,7 @@ import employeeProfileRoutes from "./modules/employeeProfile/employeeProfile.rou
 import locationRoutes from "./modules/location/location.routes";
 import saleOrderCancelRoutes from "./modules/saleOrder/saleOrderCancel.routes";
 import userStatusRoutes from "./modules/userStatus/userStatus.routes";
+import passwordOtpRoutes from "./modules/passwordOtp/passwordOtp.routes";
 import leaveBulkRoutes from "./modules/leave/leaveBulk.routes";
 import reportingRoutes from "./modules/reporting/reporting.routes";
 import employee360Routes from "./modules/employee360/employee360.routes";
@@ -148,6 +149,9 @@ app.use("/admin", employeeProfileRoutes);
 app.use("/admin", locationRoutes);
 app.use("/admin", saleOrderCancelRoutes);
 app.use("/admin", userStatusRoutes);
+app.use("/admin", passwordOtpRoutes);
+// Same routes for the mobile app (admin token from /api/login).
+app.use("/api", passwordOtpRoutes);
 app.use("/admin", leaveBulkRoutes);
 app.use("/admin", reportingRoutes);
 app.use("/admin", employee360Routes);

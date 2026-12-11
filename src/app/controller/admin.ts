@@ -1,8 +1,8 @@
 
-import { Op, fn, col, cast,literal, Sequelize } from "sequelize";
+import { Op, fn, col, cast,literal, Sequelize, QueryTypes } from "sequelize";
 import { assertCancelAllowedForCompany, orderCompanyOf } from "../../modules/saleOrder/saleOrderCancel.service";
 import { employeeIdSearchConditions } from "../../modules/shared/employeeIdSearch";
-import { dropFellowAdmins } from "../../modules/shared/userHierarchy";
+import { dropFellowAdmins, dropDeletedUserIds } from "../../modules/shared/userHierarchy";
 import {sequelize} from "../../config/dbConnection";
 import { getObjectFromSpaces, SpacesFile } from "../../config/spaces";
 import { Readable } from "stream";
@@ -199,6 +199,11 @@ export const GetAllUser = async (
     }
 
     const where: any = { id: idFilter };
+
+    // Employees the owner deleted (status "delete") are hidden from everyone;
+    // only the owner ("user") / super_admin can list them, with ?deleted=only.
+    const canSeeDeleted = loggedInRole === "user" || loggedInRole === "super_admin";
+    where.status = canSeeDeleted && req.query.deleted === "only" ? "delete" : { [Op.ne]: "delete" };
 
     if (role) where.role = role;
     // Optional ?excludeRole=admin — Employee Management sends it when an
@@ -2076,8 +2081,20 @@ export const UpdateExpense = async (
     // reaches this branch as itself instead of needing to misreport its role
     // as "admin" in the request body to pass the old body-trusted check.
     if (role === "admin" || role === "super_admin") {
-      // Check if manager approved first
+      // Check if manager approved first — unless the claimant has no manager
+      // at all (reports straight to an admin/owner): then the admin is the
+      // only approver and decides both levels at once. FIX: such claims were
+      // stuck forever with "Manager must approve first".
       if (item.approvedByAdmin !== "accepted") {
+        const hasManager = (await usersWithManagerAbove([Number(userId)])).has(Number(userId));
+        const decision = approvedBySuperAdmin ?? approvedByAdmin;
+        if (!hasManager && Number(userId) !== Number(loggedInId) && ["accepted", "rejected", "not_clear"].includes(decision)) {
+          item.approvedByAdmin = decision;
+          item.approvedBySuperAdmin = decision;
+          await item.save();
+          createSuccess(res, "Admin approval updated", { expense: item });
+          return;
+        }
         badRequest(res, "Manager must approve first before admin approval.");
         return;
       }
@@ -2316,6 +2333,29 @@ const buildExpenseQuery = async (req: Request) => {
     return { loggedInId, isAdminRole, allUserIds, expenseWhere };
 };
 
+// Which of these users have a manager somewhere above them in the team tree
+// (UserCreators, walking up until an admin / owner / super_admin). Those who
+// don't report straight to an admin, so their expenses skip the manager step.
+const usersWithManagerAbove = async (userIds: number[]): Promise<Set<number>> => {
+  const ids = Array.from(new Set(userIds.filter((n) => Number.isInteger(n) && n > 0)));
+  if (!ids.length) return new Set();
+  const rows: any[] = await sequelize.query(
+    `WITH RECURSIVE chain AS (
+       SELECT uc.user_id AS start, uc.created_by_user_id AS up, 1 AS depth
+         FROM "UserCreators" uc WHERE uc.user_id IN (:ids)
+       UNION ALL
+       SELECT c.start, uc.created_by_user_id, c.depth + 1
+         FROM chain c
+         JOIN users u ON u.id = c.up AND u.role NOT IN ('manager', 'admin', 'user', 'super_admin')
+         JOIN "UserCreators" uc ON uc.user_id = c.up
+        WHERE c.depth < 8
+     )
+     SELECT DISTINCT c.start FROM chain c JOIN users u ON u.id = c.up WHERE u.role = 'manager'`,
+    { replacements: { ids }, type: QueryTypes.SELECT }
+  );
+  return new Set(rows.map((r) => Number(r.start)));
+};
+
 export const GetExpense = async (
   req: Request,
   res: Response
@@ -2384,10 +2424,16 @@ export const GetExpense = async (
       };
     }
 
+    // managerApprovalRequired: false when nobody above the claimant is a
+    // manager (they report straight to an admin/owner) — the admin then
+    // approves in one step (see UpdateExpense).
+    const withManager = await usersWithManagerAbove(rows.map((r: any) => Number(r.userId)));
+    const data = rows.map((r: any) => ({ ...r.toJSON(), managerApprovalRequired: withManager.has(Number(r.userId)) }));
+
     res.status(200).json({
       success: true,
       message: "Expense fetched successfully",
-      data: rows,
+      data,
       pagination: {
         totalRecords: count,
         totalPages: Math.ceil(count / limit) || 1,
@@ -2690,7 +2736,11 @@ export const buildDashboardSummary = async (userData: JwtPayload) => {
     // query instead of one query per user — this endpoint was the slowest
     // consumer of the hierarchy walk, so it gets the fast path while every
     // other caller keeps using the original, unmodified function.
-    const childIds = await getCompanyScopedChildUserIdsFast(loggedInId, callerCompanyId);
+    const fullChildIds = await getCompanyScopedChildUserIdsFast(loggedInId, callerCompanyId);
+    // People-centric counts (headcount, attendance, leave, expenses) leave
+    // out employees the owner deleted; business totals (allUserIds) keep
+    // their past sales.
+    const childIds = await dropDeletedUserIds(fullChildIds);
     // A manager is often personally operational too (holding their own
     // meetings, closing their own quotations/invoices, carrying their own
     // tasks/leave balance) — counting only childIds for those specific
@@ -2700,7 +2750,7 @@ export const buildDashboardSummary = async (userData: JwtPayload) => {
     // team-only by definition — e.g. you don't approve your own leave/expense,
     // and you're not a member of your own team headcount — see each field
     // below for which id list it uses.
-    const allUserIds = [Number(loggedInId), ...childIds];
+    const allUserIds = [Number(loggedInId), ...fullChildIds];
 
     // FIX: was `new Date().toISOString().slice(0, 10)` — toISOString()
     // converts to UTC first, which rolls the calendar day backward for any

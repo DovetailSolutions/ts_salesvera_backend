@@ -1,3 +1,4 @@
+import * as PasswordOtp from "../../modules/passwordOtp/passwordOtp.service";
 import { Op, fn, col, where, cast, literal } from "sequelize";
 import { assertCancelAllowedForCompany, orderCompanyOf } from "../../modules/saleOrder/saleOrderCancel.service";
 import { employeeIdSearchConditions } from "../../modules/shared/employeeIdSearch";
@@ -609,7 +610,8 @@ export const MySalePerson = async (
     }
 
     /** ✅ Search condition */
-    const where: any = {};
+    // Employees the owner deleted are hidden from managers.
+    const where: any = { status: { [Op.ne]: "delete" } };
     // The endpoint's whole purpose is "my sale persons" — default the role
     // filter accordingly so a recursive team lookup (which also picks up
     // any intermediate managers) doesn't hand back the wrong role. Still
@@ -1026,13 +1028,18 @@ export const CreateMeeting = async (
     /** --------------------------
      * 3️⃣ Find or Create Company
      * -------------------------- */
+    // FIX: companyEmail is optional, but an omitted one went into the WHERE
+    // as `undefined` and Sequelize refused the query ("WHERE parameter
+    // company_email has invalid undefined value") — so a meeting without a
+    // client e-mail could never be created. No e-mail now matches a company
+    // saved without one.
+    const companyEmailValue = companyEmail ? companyEmail : null;
     let company = await MeetingCompany.findOne({
       where: {
         companyName,
         personName,
         mobileNumber,
-        companyEmail,
-
+        companyEmail: companyEmailValue ?? { [Op.or]: [null, ""] },
       },
     });
 
@@ -1042,7 +1049,7 @@ export const CreateMeeting = async (
           companyName,
           personName,
           mobileNumber,
-          companyEmail,
+          companyEmail: companyEmailValue,
           customerType,
           state,
           city,
@@ -3991,6 +3998,7 @@ export const forgotPassword = async (
     user.otp = otp;
     user.otpExpiry = new Date(Date.now() + 10 * 60 * 1000);
     await user.save();
+    await PasswordOtp.resetEmailOtpAttempts(Number(user.id));
 
     // Send response FIRST
     createSuccess(res, "OTP sent to your email");
@@ -4022,16 +4030,20 @@ export const verifyOtp = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    // Check OTP match
-    if (user.otp !== otp) {
-      badRequest(res, "Invalid OTP");
-      return;
-    }
-
-    // Check OTP expiry
-    if (!user.otpExpiry || new Date(user.otpExpiry) < new Date()) {
-      badRequest(res, "OTP has expired");
-      return;
+    // Either the e-mail OTP or a code the owner / an admin generated
+    // (modules/passwordOtp). 5 wrong tries max for each.
+    const emailOk = user.otp === otp && !!user.otpExpiry && new Date(user.otpExpiry) >= new Date();
+    const emailLocked = (await PasswordOtp.emailOtpAttempts(Number(user.id))) >= PasswordOtp.MAX_ATTEMPTS;
+    if (!(emailOk && !emailLocked)) {
+      if (await PasswordOtp.matchAdminOtp(Number(user.id), otp)) {
+        // fall through: marked verified below, consumed by /reset-password
+      } else {
+        await PasswordOtp.recordEmailOtpFailure(Number(user.id));
+        if (emailLocked) { badRequest(res, PasswordOtp.TOO_MANY_ATTEMPTS); return; }
+        if (user.otp === otp) { badRequest(res, "OTP has expired"); return; }
+        badRequest(res, "Invalid OTP");
+        return;
+      }
     }
 
     // OTP verified → mark it verified (not cleared): POST /api/reset-password
@@ -4075,19 +4087,24 @@ export const changePassword = async (
     const proven = otp
       ? saved === String(otp) || saved === `${VERIFIED_OTP_PREFIX}${otp}`
       : saved.startsWith(VERIFIED_OTP_PREFIX);
-    if (!user || !saved || !proven) {
-      badRequest(res, otp ? "Invalid OTP" : "Please verify the OTP sent to your email first");
-      return;
-    }
-    if (!unexpired) {
-      badRequest(res, "OTP has expired");
-      return;
+    // A code from the owner / an admin also works here directly.
+    const adminOk = !!user && !!otp && !(proven && unexpired) && (await PasswordOtp.matchAdminOtp(Number(user.id), otp, { consume: true }));
+    if (!adminOk) {
+      if (!user || !saved || !proven) {
+        badRequest(res, otp ? "Invalid OTP" : "Please verify the OTP sent to your email first");
+        return;
+      }
+      if (!unexpired) {
+        badRequest(res, "OTP has expired");
+        return;
+      }
     }
 
     user.set("password", newPassword); // hashed by the model's beforeUpdate hook
     user.otp = null;
     user.otpExpiry = null;
     await user.save();
+    await PasswordOtp.afterPasswordReset(Number(user.id));
 
     createSuccess(res, "Password changed successfully");
   } catch (error) {
