@@ -1,3 +1,4 @@
+import { applySecurity } from "./config/security";
 import dotenv from "dotenv";
 dotenv.config();
 
@@ -105,6 +106,10 @@ app.use(
 app.use(cookieParser());
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
+
+// Security headers + rate limits (config/security.ts). After the body
+// parsers (login / OTP limits key on the e-mail), before every route.
+applySecurity(app);
 
 // ✅ Global JSON syntax error handler
 app.use((err: any, req: Request, res: Response, next: any) => {
