@@ -266,16 +266,19 @@ export const updateTask = async (req: Request, res: Response): Promise<void> => 
 
 // ─────────────────────────────────────────────────────────────────────────────
 // DELETE /admin/task/delete/:id
-// Admin → can delete any task in their company
-// Manager → can delete only tasks they created
+// Owner / super_admin → can delete any task in their company
+// Admin / manager / employee → can't delete tasks (blocked here and at the route)
 // ─────────────────────────────────────────────────────────────────────────────
 export const deleteTask = async (req: Request, res: Response): Promise<void> => {
   try {
     const { userId, role, companyId } = getUser(req);
     const { id } = req.params;
 
+    if (!["super_admin", "user"].includes(String(role))) {
+      res.status(403).json({ success: false, message: "Only the company owner can delete tasks" });
+      return;
+    }
     const where: any = { id, companyId };
-    if (role === "manager") where.assignedBy = userId;
 
     const deleted = await Task.destroy({ where });
 

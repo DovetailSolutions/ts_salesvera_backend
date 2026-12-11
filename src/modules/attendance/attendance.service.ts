@@ -1,6 +1,6 @@
 import { Op, fn, col } from "sequelize";
 import { employeeIdSearchConditions } from "../shared/employeeIdSearch";
-import { dropFellowAdmins } from "../shared/userHierarchy";
+import { dropFellowAdmins, dropDeletedUserIds } from "../shared/userHierarchy";
 import { getObjectFromSpaces, SpacesFile } from "../../config/spaces";
 import { Readable } from "stream";
 import * as XLSX from "xlsx";
@@ -44,7 +44,8 @@ const NON_STAFF_ROLES = ["admin", "user", "super_admin"];
 const onlyStaffIds = async (ids: number[]): Promise<number[]> => {
   if (!ids.length) return [];
   const rows = await (User as any).findAll({
-    where: { id: { [Op.in]: ids }, role: { [Op.notIn]: NON_STAFF_ROLES } },
+    // Employees the owner deleted don't appear in team attendance.
+    where: { id: { [Op.in]: ids }, role: { [Op.notIn]: NON_STAFF_ROLES }, status: { [Op.ne]: "delete" } },
     attributes: ["id"],
   });
   const keep = new Set(rows.map((r: any) => Number(r.id)));
@@ -463,7 +464,8 @@ export const attendanceBook = async (userId: number, callerCompanyId: number | n
   // getCompanyScopedChildUserIds, just fewer DB round-trips. Only this call
   // site was switched; every other caller of getCompanyScopedChildUserIds
   // is untouched.
-  const childIds = await dropFellowAdmins(userId, await getCompanyScopedChildUserIdsFast(userId, callerCompanyId));
+  // Employees the owner deleted are left out of the attendance register.
+  const childIds = await dropDeletedUserIds(await dropFellowAdmins(userId, await getCompanyScopedChildUserIdsFast(userId, callerCompanyId)));
 
   if (!childIds.length) {
     throw new ServiceError("No child users found");

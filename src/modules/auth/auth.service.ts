@@ -1,3 +1,4 @@
+import * as PasswordOtp from "../passwordOtp/passwordOtp.service";
 import bcrypt from "bcrypt";
 import { ServiceError } from "../shared/serviceError";
 import * as Middleware from "../../app/middlewear/comman";
@@ -853,6 +854,7 @@ export const forgotPassword = async (body: any) => {
   user.otp = otp;
   user.otpExpiry = new Date(Date.now() + 10 * 60 * 1000);
   await user.save();
+  await PasswordOtp.resetEmailOtpAttempts(Number(user.id));
 
   forgotpassword("Password Reset OTP", otp, user.email, user.otpExpiry);
 };
@@ -865,8 +867,7 @@ export const verifyOtp = async (body: any) => {
   const user: any = await Middleware.FindByEmailInTenant(User, email, loginTenantId);
   if (!user) throw new ServiceError("User not found");
 
-  if (user.otp !== otp) throw new ServiceError("Invalid OTP");
-  if (!user.otpExpiry || new Date(user.otpExpiry) < new Date()) throw new ServiceError("OTP has expired");
+  await checkResetOtp(user, otp, { consume: false });
 
   // Deliberately does NOT consume the OTP any more. This endpoint only tells
   // the UI whether to advance to the "choose a new password" step; the OTP
@@ -893,13 +894,26 @@ export const changePassword = async (body: any) => {
   const user: any = await Middleware.FindByEmailInTenant(User, email, loginTenantId);
   if (!user) throw new ServiceError("User not found");
 
-  if (!user.otp || user.otp !== otp) throw new ServiceError("Invalid OTP");
-  if (!user.otpExpiry || new Date(user.otpExpiry) < new Date()) throw new ServiceError("OTP has expired");
+  await checkResetOtp(user, otp, { consume: true });
 
   user.set("password", newPassword);
   user.otp = null;
   user.otpExpiry = null;
   await user.save();
+  await PasswordOtp.afterPasswordReset(Number(user.id));
+};
+
+// The e-mail OTP or a code the owner / an admin generated
+// (modules/passwordOtp) — 5 wrong tries max for each.
+const checkResetOtp = async (user: any, otp: unknown, { consume }: { consume: boolean }) => {
+  const emailOk = !!user.otp && user.otp === otp && !!user.otpExpiry && new Date(user.otpExpiry) >= new Date();
+  const emailLocked = (await PasswordOtp.emailOtpAttempts(Number(user.id))) >= PasswordOtp.MAX_ATTEMPTS;
+  if (emailOk && !emailLocked) return;
+  if (await PasswordOtp.matchAdminOtp(Number(user.id), otp, { consume })) return;
+  await PasswordOtp.recordEmailOtpFailure(Number(user.id));
+  if (emailLocked) throw new ServiceError(PasswordOtp.TOO_MANY_ATTEMPTS);
+  if (user.otp && user.otp === otp) throw new ServiceError("OTP has expired");
+  throw new ServiceError("Invalid OTP");
 };
 
 

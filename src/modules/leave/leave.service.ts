@@ -1,5 +1,5 @@
 import { User, CompanyLeave, Leave, Attendance, EmployeeLeaveTypeBalance, Shift, sequelize } from "../../config/dbConnection";
-import { dropFellowAdmins } from "../shared/userHierarchy";
+import { dropFellowAdmins, dropDeletedUserIds } from "../shared/userHierarchy";
 import { Op, QueryTypes } from "sequelize";
 import { ServiceError } from "../shared/serviceError";
 import { getCompanyScopedChildUserIds, getCompanyScopedChildUserIdsFast } from "../shared/userHierarchy";
@@ -722,7 +722,8 @@ export const getTeamLeaveBalances = async (
     });
     childIds = allUsers.map((u: any) => u.id);
   } else {
-    childIds = await dropFellowAdmins(loggedInId, await getCompanyScopedChildUserIdsFast(loggedInId, callerCompanyId));
+    // Employees the owner deleted are left out of the balances list.
+    childIds = await dropDeletedUserIds(await dropFellowAdmins(loggedInId, await getCompanyScopedChildUserIdsFast(loggedInId, callerCompanyId)));
   }
 
   let leaveTypes = callerCompanyId ? await LeaveRepo.findCompanyLeaveTypesForCompany(callerCompanyId) : [];

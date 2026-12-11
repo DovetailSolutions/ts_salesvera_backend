@@ -1,4 +1,5 @@
-import { sequelize, EmployeeExtraDetails } from "../../config/dbConnection";
+import { sequelize, EmployeeExtraDetails, User } from "../../config/dbConnection";
+import { FindByEmailInTenant, normalizeLoginEmail } from "../../app/middlewear/comman";
 import { Op } from "sequelize";
 import { getOrgWideUserIdsForCaller } from "../shared/userHierarchy";
 import { dropFellowAdmins } from "../shared/userHierarchy";
@@ -233,18 +234,102 @@ export const saveBulkExtraDetails = async (
   });
 };
 
+// ── Basic account fields (name, login email, mobile, DOB) ───────────────
+// Only the admin / owner / super_admin may change these, and only for
+// someone else on their team (assertAccess above already checked the team).
+// Email stays unique inside the company (tenant) — it's the login id — and
+// the mobile number too (stored as 10 digits, India for now).
+const BASIC_FIELDS = ["firstName", "lastName", "email", "phone", "dob"] as const;
+const BASIC_EDITOR_ROLES = new Set(["admin", "user", "super_admin"]);
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const normalizeMobile = (raw: unknown): string => {
+  let d = String(raw ?? "").replace(/\D/g, "");
+  if (d.length === 12 && d.startsWith("91")) d = d.slice(2);
+  if (d.length === 11 && d.startsWith("0")) d = d.slice(1);
+  return d;
+};
+
+const buildBasicUpdate = async (caller: Caller, targetUserId: number, body: Record<string, any>) => {
+  const sent = BASIC_FIELDS.filter((k) => Object.prototype.hasOwnProperty.call(body, k));
+  if (sent.length === 0) return null;
+  if (targetUserId === caller.callerId || !BASIC_EDITOR_ROLES.has(String(caller.callerRole))) {
+    throw new ServiceError("Only an admin can change an employee's name, email or mobile number.", 403);
+  }
+
+  const target: any = await (User as any).findByPk(targetUserId, { attributes: ["id", "email", "phone", "tenantId"] });
+  const update: Record<string, any> = {};
+
+  if (sent.includes("firstName")) {
+    const v = String(body.firstName ?? "").trim();
+    if (!v) throw new ServiceError("First name is required.");
+    if (v.length > 100) throw new ServiceError("First name is too long.");
+    update.firstName = v;
+  }
+  if (sent.includes("lastName")) {
+    const v = String(body.lastName ?? "").trim();
+    if (v.length > 100) throw new ServiceError("Last name is too long.");
+    update.lastName = v || null;
+  }
+  if (sent.includes("email")) {
+    const v = normalizeLoginEmail(body.email);
+    if (!v) throw new ServiceError("Email is required.");
+    if (!EMAIL_REGEX.test(v)) throw new ServiceError("Enter a valid email address.");
+    if (v !== normalizeLoginEmail(target.email)) {
+      const taken: any = await FindByEmailInTenant(User, v, target.tenantId ?? null);
+      if (taken && Number(taken.id) !== targetUserId) throw new ServiceError("This email is already used by another account.");
+    }
+    update.email = v;
+  }
+  if (sent.includes("phone")) {
+    const v = normalizeMobile(body.phone);
+    if (!/^[6-9]\d{9}$/.test(v)) throw new ServiceError("Enter a valid 10-digit Indian mobile number.");
+    if (v !== normalizeMobile(target.phone)) {
+      const taken: any = await (User as any).findOne({
+        where: {
+          id: { [Op.ne]: targetUserId },
+          ...(target.tenantId != null ? { tenantId: target.tenantId } : {}),
+          phone: { [Op.in]: [v, `+91${v}`, `91${v}`, `0${v}`] },
+          status: { [Op.ne]: "delete" },
+        },
+        attributes: ["id"],
+      });
+      if (taken) throw new ServiceError("This mobile number is already used by another employee.");
+    }
+    update.phone = v;
+  }
+  if (sent.includes("dob")) {
+    const v = body.dob ? String(body.dob).slice(0, 10) : null;
+    if (v && (!/^\d{4}-\d{2}-\d{2}$/.test(v) || isNaN(Date.parse(v)))) throw new ServiceError("Date of birth is not a valid date.");
+    if (v && new Date(v) > new Date()) throw new ServiceError("Date of birth can't be in the future.");
+    update.dob = v;
+  }
+  return update;
+};
+
 export const updateProfile = async (caller: Caller, targetUserId: number, body: Record<string, any>) => {
   await assertTargetInScope(targetUserId);
   await assertAccess(caller, targetUserId, "employee-profile", "update");
   validateExtraDetails(body);
+  const basicUpdate = await buildBasicUpdate(caller, targetUserId, body);
 
   const fields: Record<string, any> = { companyId: caller.callerCompanyId, updatedBy: caller.callerId };
+  let extraSent = false;
   for (const key of EXTRA_DETAILS_FIELDS) {
-    if (Object.prototype.hasOwnProperty.call(body, key)) fields[key] = body[key];
+    if (Object.prototype.hasOwnProperty.call(body, key)) { fields[key] = body[key]; extraSent = true; }
   }
-  if (!(await Repo.findExtraDetails(targetUserId))) fields.createdBy = caller.callerId;
 
-  return Repo.upsertExtraDetails(targetUserId, fields);
+  // Everything is validated above, before anything is written.
+  if (basicUpdate && Object.keys(basicUpdate).length) {
+    await (User as any).update(basicUpdate, { where: { id: targetUserId } });
+  }
+  let extraDetails: any = null;
+  if (extraSent || !basicUpdate) {
+    if (!(await Repo.findExtraDetails(targetUserId))) fields.createdBy = caller.callerId;
+    extraDetails = await Repo.upsertExtraDetails(targetUserId, fields);
+  }
+  if (!basicUpdate) return extraDetails;
+  return { user: await Repo.findUserSafeById(targetUserId), extraDetails };
 };
 
 // ── Bank accounts ────────────────────────────────────────────────────────

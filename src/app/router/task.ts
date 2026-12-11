@@ -10,6 +10,8 @@ router.post(  "/create",      tokenCheck, authorizeRoles(...ADMIN_AND_MANAGER), 
 router.get(   "/list",        tokenCheck, authorizeRoles(...ADMIN_AND_MANAGER), TaskController.getAllTasks);
 router.get(   "/:id",         tokenCheck, authorizeRoles(...ADMIN_AND_MANAGER), TaskController.getTaskById);
 router.patch( "/update/:id",  tokenCheck, authorizeRoles(...ADMIN_AND_MANAGER), TaskController.updateTask);
-router.delete("/delete/:id",  tokenCheck, authorizeRoles(...ADMIN_AND_MANAGER), TaskController.deleteTask);
+// Only the owner / super_admin may delete a task — admins, managers and
+// employees can't (they can still update status).
+router.delete("/delete/:id",  tokenCheck, authorizeRoles("super_admin", "user"), TaskController.deleteTask);
 
 export default router;

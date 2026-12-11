@@ -1,6 +1,6 @@
 import { User } from "../../config/dbConnection";
 import { ServiceError } from "../shared/serviceError";
-import { getCompanyScopedChildUserIds } from "../shared/userHierarchy";
+import { getCompanyScopedChildUserIds, getAllChildUserIds } from "../shared/userHierarchy";
 import { revokeAllSessionsForUser } from "../auth/refreshSession.service";
 import { forceLogoutUser } from "../../config/notificationService";
 
@@ -72,4 +72,45 @@ export const setUserStatus = async (caller: Caller, targetUserId: number, status
     previousStatus,
     status: target.status as UserStatus,
   };
+};
+
+// ── Soft delete (owner only) ────────────────────────────────────────────────
+// The tenant owner ("user") removes an employee or manager: status "delete".
+// Nothing is erased (attendance, clients, orders stay), but the person can't
+// log in, is signed out everywhere, and disappears from admin / manager
+// lists. Only the owner sees deleted people (Employee Management →
+// "Deleted employees") and can restore them.
+const DELETABLE_ROLES = ["employee", "manager"];
+
+const ownerTarget = async (caller: Caller, targetUserId: number) => {
+  if (caller.role !== "user") throw new ServiceError("Only the company owner can delete or restore employees", 403);
+  if (!Number.isInteger(targetUserId) || targetUserId <= 0) throw new ServiceError("Valid userId is required");
+  const target: any = await User.findByPk(targetUserId, { attributes: ["id", "role", "status", "firstName", "lastName", "email"] });
+  if (!target) throw new ServiceError("User not found", 404);
+  if (!DELETABLE_ROLES.includes(target.role)) throw new ServiceError("Only employees and managers can be deleted", 400);
+  const team = await getAllChildUserIds(caller.userId);
+  if (!team.includes(targetUserId)) throw new ServiceError("This person is not in your company", 403);
+  return target;
+};
+
+const nameOf = (t: any) => [t.firstName, t.lastName].filter(Boolean).join(" ") || t.email;
+
+export const softDeleteUser = async (caller: Caller, targetUserId: number) => {
+  const target = await ownerTarget(caller, targetUserId);
+  const previousStatus = target.status;
+  if (previousStatus !== "delete") {
+    target.status = "delete";
+    await target.save();
+  }
+  await revokeAllSessionsForUser(targetUserId).catch((err) => console.error("userStatus: session revoke failed:", err));
+  forceLogoutUser(targetUserId, "ACCOUNT_DELETED", "Your account has been removed. Please contact your company.");
+  return { userId: target.id, name: nameOf(target), role: target.role, previousStatus, status: "delete" };
+};
+
+export const restoreUser = async (caller: Caller, targetUserId: number) => {
+  const target = await ownerTarget(caller, targetUserId);
+  if (target.status !== "delete") throw new ServiceError("This person is not deleted", 400);
+  target.status = "active";
+  await target.save();
+  return { userId: target.id, name: nameOf(target), role: target.role, status: "active" };
 };

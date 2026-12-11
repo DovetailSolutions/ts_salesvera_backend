@@ -3,6 +3,7 @@ import { JwtPayload } from "jsonwebtoken";
 import { createSuccess } from "../../app/middlewear/errorMessage";
 import { handleServiceError } from "../shared/handleServiceError";
 import * as AnnouncementService from "./announcement.service";
+import { withISTTimes } from "../shared/istTime";
 
 // ============================================================
 // Announcement controller — thin HTTP layer, same shape as leave.controller.ts.
@@ -23,7 +24,7 @@ export const create = async (req: Request, res: Response): Promise<void> => {
   try {
     const { userId, role, companyId } = getCaller(req);
     const result = await AnnouncementService.createAnnouncement(userId, role, companyId, req.body);
-    createSuccess(res, "Announcement created", result, 201);
+    createSuccess(res, "Announcement created", withISTTimes(result), 201);
   } catch (error) {
     handleServiceError(res, error);
   }
@@ -46,7 +47,7 @@ export const getSent = async (req: Request, res: Response): Promise<void> => {
     res.status(200).json({
       success: true,
       message: "Sent announcements fetched",
-      data: result.data,
+      data: withISTTimes(result.data),
       page: result.page,
       limit: result.limit,
       totalRecords: result.totalRecords,
@@ -64,7 +65,7 @@ export const getReceived = async (req: Request, res: Response): Promise<void> =>
     res.status(200).json({
       success: true,
       message: "Received announcements fetched",
-      data: result.data,
+      data: withISTTimes(result.data),
       page: result.page,
       limit: result.limit,
       totalRecords: result.totalRecords,
@@ -89,7 +90,7 @@ export const getDetail = async (req: Request, res: Response): Promise<void> => {
   try {
     const { userId } = getCaller(req);
     const result = await AnnouncementService.getAnnouncementDetail(Number(req.params.id), userId);
-    createSuccess(res, "Announcement fetched", result);
+    createSuccess(res, "Announcement fetched", withISTTimes(result));
   } catch (error) {
     handleServiceError(res, error);
   }
@@ -102,7 +103,7 @@ export const getRecipientBreakdown = async (req: Request, res: Response): Promis
     res.status(200).json({
       success: true,
       message: "Recipient breakdown fetched",
-      data: result.data,
+      data: withISTTimes(result.data),
       page: result.page,
       limit: result.limit,
       totalRecords: result.totalRecords,
@@ -117,7 +118,7 @@ export const markRead = async (req: Request, res: Response): Promise<void> => {
   try {
     const { userId } = getCaller(req);
     const result = await AnnouncementService.markRead(Number(req.params.id), userId);
-    createSuccess(res, "Marked as read", result);
+    createSuccess(res, "Marked as read", withISTTimes(result));
   } catch (error) {
     handleServiceError(res, error);
   }
@@ -137,7 +138,7 @@ export const cancel = async (req: Request, res: Response): Promise<void> => {
   try {
     const { userId } = getCaller(req);
     const result = await AnnouncementService.cancelAnnouncement(Number(req.params.id), userId);
-    createSuccess(res, "Announcement cancelled", result);
+    createSuccess(res, "Announcement cancelled", withISTTimes(result));
   } catch (error) {
     handleServiceError(res, error);
   }

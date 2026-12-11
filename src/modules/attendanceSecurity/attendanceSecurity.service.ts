@@ -1,4 +1,4 @@
-import { UniqueConstraintError } from "sequelize";
+import { UniqueConstraintError, QueryTypes } from "sequelize";
 import { sequelize } from "../../config/dbConnection";
 import { ServiceError } from "../shared/serviceError";
 import { assertCanAct, filterActableUsers } from "../geoFencing/geoFencing.service";
@@ -487,6 +487,25 @@ export const revokeTrustedDevice = async (
 // are fire-and-forget: a notification failure must never surface as an
 // attendance-punch or admin-approval failure to the caller who triggered it.
 
+// Every manager in the employee's reporting chain (UserCreators, walking up
+// until an admin / owner / super_admin).
+const managersAbove = async (userId: number): Promise<number[]> => {
+  const rows: any[] = await sequelize.query(
+    `WITH RECURSIVE chain AS (
+       SELECT uc.created_by_user_id AS up, 1 AS depth FROM "UserCreators" uc WHERE uc.user_id = :userId
+       UNION ALL
+       SELECT uc.created_by_user_id, c.depth + 1
+         FROM chain c
+         JOIN users u ON u.id = c.up AND u.role NOT IN ('admin', 'user', 'super_admin')
+         JOIN "UserCreators" uc ON uc.user_id = c.up
+        WHERE c.depth < 8
+     )
+     SELECT DISTINCT c.up AS id FROM chain c JOIN users u ON u.id = c.up WHERE u.role = 'manager' AND u.status = 'active'`,
+    { replacements: { userId }, type: QueryTypes.SELECT }
+  );
+  return rows.map((r) => Number(r.id));
+};
+
 const notifyDeviceChangeRequested = (
   userId: number,
   companyId: number | null,
@@ -495,11 +514,18 @@ const notifyDeviceChangeRequested = (
   action: string = "mark attendance"
 ): void => {
   (async () => {
-    const [user, adminIds] = await Promise.all([Repo.findUserById(userId), getCompanyAdminIds(companyId)]);
-    if (adminIds.length === 0) return;
+    // The company's admins AND the employee's manager(s) — the people who
+    // approve the request. Managers used to get nothing.
+    const [user, adminIds, managerIds] = await Promise.all([
+      Repo.findUserById(userId),
+      getCompanyAdminIds(companyId),
+      managersAbove(userId),
+    ]);
+    const receivers = Array.from(new Set([...adminIds, ...managerIds])).filter((id) => id !== userId);
+    if (receivers.length === 0) return;
     const userLabel = user ? `${user.firstName ?? ""} ${user.lastName ?? ""}`.trim() || user.email : `User #${userId}`;
     await Promise.all(
-      adminIds.map((adminId) =>
+      receivers.map((adminId) =>
         sendNotification({
           receiverId: adminId,
           senderId: userId,

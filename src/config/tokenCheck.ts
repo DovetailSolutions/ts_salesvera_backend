@@ -1,4 +1,4 @@
-import { Op } from "sequelize";
+import { Op, QueryTypes } from "sequelize";
 import { Request, Response, NextFunction } from "express";
 import jwt, { JwtPayload } from "jsonwebtoken";
 import { User, Company, CompanyManager, CompanyAdmin } from "./dbConnection";
@@ -130,6 +130,23 @@ export const resolveCompanyId = async (
  * enriched, server-resolved `req.userData` (never trusting anything the
  * client sends beyond the signed token itself).
  */
+// True when the user reset their password after this token was issued
+// (users."passwordChangedAt", migration 0062). Compared in whole seconds,
+// like the token's iat. Fails open if the column isn't there yet.
+const tokenOlderThanPasswordReset = async (userId: number, iat: unknown): Promise<boolean> => {
+  if (typeof iat !== "number") return false;
+  try {
+    const [row] = (await User.sequelize!.query(
+      `SELECT "passwordChangedAt" FROM "users" WHERE "id" = :id`,
+      { replacements: { id: userId }, type: QueryTypes.SELECT }
+    )) as any[];
+    if (!row?.passwordChangedAt) return false;
+    return iat < Math.floor(new Date(row.passwordChangedAt).getTime() / 1000);
+  } catch {
+    return false;
+  }
+};
+
 export const createTokenCheck = (allowedRoles: string[]) => {
   return async (req: CustomRequest, res: Response, next: NextFunction): Promise<any> => {
     try {
@@ -187,19 +204,31 @@ export const createTokenCheck = (allowedRoles: string[]) => {
       if (!item) {
         // Deactivated by an admin: 401 with a clear code so the web app and
         // the mobile app sign out instead of retrying.
-        const deactivated = (await User.findOne({ where: { id, status: "deActive" }, attributes: ["id"] })) as any;
+        const deactivated = (await User.findOne({ where: { id, status: { [Op.in]: ["deActive", "delete"] } }, attributes: ["id", "status"] })) as any;
         if (deactivated) {
+          const removed = deactivated.status === "delete";
           return res.status(401).json({
             code: "401",
             success: false,
-            message: "Your account has been deactivated. Please contact your admin.",
-            data: { code: "ACCOUNT_DEACTIVATED" },
+            message: removed ? "Your account has been removed. Please contact your company." : "Your account has been deactivated. Please contact your admin.",
+            data: { code: removed ? "ACCOUNT_DELETED" : "ACCOUNT_DEACTIVATED" },
           });
         }
         return res.status(403).json({
           code: "403",
           success: false,
           message: "Forbidden — user not found, inactive, or insufficient role",
+        });
+      }
+
+      // Password was reset (forgot-password / admin OTP) after this token was
+      // issued → sign out, like a deactivation.
+      if (await tokenOlderThanPasswordReset(id, (decoded as any).iat)) {
+        return res.status(401).json({
+          code: "401",
+          success: false,
+          message: "Your password was changed. Please log in again.",
+          data: { code: "PASSWORD_CHANGED" },
         });
       }
 
