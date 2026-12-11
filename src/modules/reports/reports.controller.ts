@@ -3,6 +3,7 @@ import { JwtPayload } from "jsonwebtoken";
 import { createSuccess, badRequest, forbidden } from "../../app/middlewear/errorMessage";
 import { ServiceError } from "../shared/serviceError";
 import * as ReportsService from "./reports.service";
+import * as ReportsExport from "./reportsExport.service";
 import { getCompanySubscription, resolveTenantUserId } from "../subscription/featureAccess.service";
 
 const handleServiceError = (res: Response, error: unknown) => {
@@ -38,6 +39,35 @@ export const generateReport = async (req: Request, res: Response): Promise<void>
     if (!ent.features.order_management) { r.quotations = []; r.invoices = []; excluded.push("quotations", "invoices"); }
     r.excludedByPlan = excluded;
     createSuccess(res, "Report generated successfully", r);
+  } catch (error) {
+    handleServiceError(res, error);
+  }
+};
+
+const callerOf = (req: Request) => {
+  const u = req.userData as JwtPayload;
+  return { userId: Number(u.userId), role: String(u.role) };
+};
+
+// GET /admin/reports/overview?companyId&fromDate&toDate — rows per module.
+export const reportOverview = async (req: Request, res: Response): Promise<void> => {
+  try {
+    createSuccess(res, "Report overview", await ReportsExport.overview(callerOf(req), req.query));
+  } catch (error) {
+    handleServiceError(res, error);
+  }
+};
+
+// GET /admin/reports/download?companyId&fromDate&toDate&modules=attendance,leaves|all
+export const downloadReport = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const file = await ReportsExport.download(callerOf(req), req.query);
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", `attachment; filename="${file.filename}"`);
+    res.setHeader("Access-Control-Expose-Headers", "Content-Disposition, X-Report-Modules, X-Report-Skipped");
+    res.setHeader("X-Report-Modules", file.modules.join(","));
+    res.setHeader("X-Report-Skipped", file.skippedByPlan.join(","));
+    res.send(file.body);
   } catch (error) {
     handleServiceError(res, error);
   }

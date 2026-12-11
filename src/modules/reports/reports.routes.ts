@@ -11,5 +11,8 @@ import * as ReportsController from "./reports.controller";
 const router = Router();
 
 router.get("/reports/generate", tokenCheck, checkPermission("insights", "view"), ReportsController.generateReport);
+// Module-wise Excel reports built on the server (reportsExport.service.ts).
+router.get("/reports/overview", tokenCheck, checkPermission("insights", "view"), ReportsController.reportOverview);
+router.get("/reports/download", tokenCheck, checkPermission("insights", "view"), ReportsController.downloadReport);
 
 export default router;
