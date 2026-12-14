@@ -120,21 +120,40 @@ export const parsePositiveId = (value: unknown, label: string): number => {
   return id;
 };
 
-/** Status a person may set by hand: never "won" (only a sale order sets it). */
+/** Status a person may set by hand. */
 export const parseManualStatus = (value: unknown): LeadStatus => {
   const status = String(value ?? "").trim().toLowerCase() as LeadStatus;
-  if (status === "won") {
-    throw new ServiceError("A lead becomes Won only when a sales order is created from it", 400, { field: "status", code: "WON_NOT_MANUAL" });
-  }
   if (!MANUAL_STATUSES.includes(status)) {
-    throw new ServiceError("Status must be one of: New, Contacted, Interested, Lost", 400, { field: "status" });
+    throw new ServiceError("Status must be one of: New, Contacted, Interested, Won, Lost", 400, { field: "status" });
   }
   return status;
 };
 
-/** Checks a manual status change; throws when not allowed. */
+/**
+ * Which open lead of the same customer + owner a new lead would duplicate:
+ * the first one that already has one of its products. Different products →
+ * null, a separate lead is fine. A new lead without products can't be told
+ * apart, so any open lead counts.
+ */
+export const findDuplicateLead = (
+  productIds: number[],
+  openLeads: { id: number; productIds: number[] }[]
+): { leadId: number; sharedProductIds: number[] } | null => {
+  if (!productIds.length) return openLeads.length ? { leadId: openLeads[0].id, sharedProductIds: [] } : null;
+  for (const lead of openLeads) {
+    const shared = productIds.filter((id) => lead.productIds.includes(id));
+    if (shared.length) return { leadId: lead.id, sharedProductIds: shared };
+  }
+  return null;
+};
+
+/** A lead is closed once its sales order exists — not merely by being Won. */
+export const assertNotClosed = (lead: { salesOrderId?: number | null }) => {
+  if (lead.salesOrderId) throw new ServiceError("This lead is Won (a sales order was created) and is closed", 409, { code: "LEAD_CLOSED" });
+};
+
+/** Checks a manual status change of a lead that isn't closed. */
 export const assertStatusChange = (from: LeadStatus, to: LeadStatus) => {
-  if (from === "won") throw new ServiceError("This lead is Won (a sales order was created) and is closed", 409, { code: "LEAD_CLOSED" });
   if (from === to) throw new ServiceError(`The lead is already ${STATUS_LABELS[to]}`, 400, { code: "SAME_STATUS" });
 };
 

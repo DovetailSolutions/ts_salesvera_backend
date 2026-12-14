@@ -333,10 +333,14 @@ test("E2 New→Interested and Interested→Lost by the manager (team lead)", asy
   assert.equal(d.history.at(-1).changedBy.id, S.managerId);
 });
 
-test("E3 manual Won refused; same status refused; unknown status refused", async () => {
+test("E3 manual Won allowed and reversible until an order exists; same status refused; unknown status refused", async () => {
   const w = await call("POST", `/api/leads/${S.L2.id}/status`, S.emp, { status: "won" });
-  assert.equal(w.status, 400);
-  assert.equal(w.data?.code, "WON_NOT_MANUAL");
+  assert.equal(w.status, 200, w.body?.message);
+  assert.equal(w.data.status, "won");
+  assert.equal(w.data.permissions.canCreateSalesOrder, true);
+  const back = await call("POST", `/api/leads/${S.L2.id}/status`, S.emp, { status: "contacted" });
+  assert.equal(back.status, 200);
+  assert.equal(back.data.wonAt, null);
   const same = await call("POST", `/api/leads/${S.L2.id}/status`, S.emp, { status: "contacted" });
   assert.equal(same.status, 400);
   const bad = await call("POST", `/api/leads/${S.L2.id}/status`, S.emp, { status: "closed" });

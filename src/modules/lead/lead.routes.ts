@@ -21,7 +21,7 @@ import * as LeadService from "./lead.service";
 //   POST   /leads                            create
 //   GET    /leads/:id                        details + products + history
 //   PATCH  /leads/:id                        edit products / notes / follow-up / source
-//   POST   /leads/:id/status                 { status } — never "won"
+//   POST   /leads/:id/status                 { status } — any, until the lead has its order
 //   POST   /leads/:id/move                   { ownerId } — admin / manager
 //   GET    /leads/:id/sales-order/prefill    sale order form pre-fill
 //   POST   /leads/:id/sales-order            create the sale order → lead Won

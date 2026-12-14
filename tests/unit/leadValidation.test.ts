@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  parseSource, parseNotes, parseFollowUpDate, parseProducts, parseManualStatus, assertStatusChange,
+  parseSource, parseNotes, parseFollowUpDate, parseProducts, parseManualStatus, assertStatusChange, assertNotClosed, findDuplicateLead,
   conversionRate, parseListFilters, assertOnlyEditableFields, isValidDateString, todayIST, MAX_NOTES,
 } from "../../src/modules/lead/lead.validation";
 
@@ -76,23 +76,25 @@ test("products: inventory ids with positive quantities; duplicates merged", () =
   throwsStatus(() => parseProducts(Array.from({ length: 51 }, (_, i) => ({ productId: i + 1, quantity: 1 }))), 400, /at most/);
 });
 
-test("status: Won can never be set by hand; only the four manual statuses", () => {
+test("status: every status can be set by hand, anything else is refused", () => {
   assert.equal(parseManualStatus("contacted"), "contacted");
   assert.equal(parseManualStatus("Interested"), "interested");
   assert.equal(parseManualStatus("lost"), "lost");
   assert.equal(parseManualStatus("new"), "new");
-  throwsStatus(() => parseManualStatus("won"), 400, /sales order/);
-  throwsStatus(() => parseManualStatus("WON"), 400, /sales order/);
+  assert.equal(parseManualStatus("won"), "won");
+  assert.equal(parseManualStatus("WON"), "won");
   throwsStatus(() => parseManualStatus("closed"), 400);
   throwsStatus(() => parseManualStatus(undefined), 400);
 });
 
-test("status transitions: any open/lost move allowed, Won is closed, no-op refused", () => {
+test("status transitions: any move allowed until the sales order exists, no-op refused", () => {
   for (const [from, to] of [["new", "contacted"], ["new", "interested"], ["new", "lost"], ["lost", "new"], ["lost", "contacted"], ["interested", "lost"]] as const) {
     assert.doesNotThrow(() => assertStatusChange(from, to));
   }
-  throwsStatus(() => assertStatusChange("won", "lost"), 409, /closed/);
-  throwsStatus(() => assertStatusChange("won", "new"), 409, /closed/);
+  assert.doesNotThrow(() => assertStatusChange("interested", "won"));
+  assert.doesNotThrow(() => assertStatusChange("won", "interested"));
+  assert.doesNotThrow(() => assertNotClosed({ salesOrderId: null }));
+  throwsStatus(() => assertNotClosed({ salesOrderId: 7 }), 409, /closed/);
   throwsStatus(() => assertStatusChange("contacted", "contacted"), 400, /already/);
 });
 
@@ -131,4 +133,12 @@ test("lead edit: only products, notes, follow-up and source; customer/status/own
   throwsStatus(() => assertOnlyEditableFields({ status: "won" }), 400, /Change Status/);
   throwsStatus(() => assertOnlyEditableFields({ ownerId: 5 }), 400, /Move Lead/);
   throwsStatus(() => assertOnlyEditableFields({}), 400, /Nothing/);
+});
+
+test("duplicate lead: only when an open lead already has one of the products", () => {
+  const open = [{ id: 2, productIds: [10, 11] }, { id: 1, productIds: [] }];
+  assert.equal(findDuplicateLead([12], open), null);
+  assert.deepEqual(findDuplicateLead([12, 11], open), { leadId: 2, sharedProductIds: [11] });
+  assert.equal(findDuplicateLead([], []), null);
+  assert.deepEqual(findDuplicateLead([], open), { leadId: 2, sharedProductIds: [] });
 });

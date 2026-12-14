@@ -13,7 +13,7 @@ import { isLeadsEnabled, leadsEnabledOrFalse } from "./lead.access";
 import { Lead, LeadHistory, LeadProduct, LeadStatus, OPEN_STATUSES, MANUAL_STATUSES, LeadEvent } from "./lead.models";
 import {
   ListFilters, ProductLine, SOURCE_LABELS, STATUS_LABELS,
-  assertOnlyEditableFields, assertStatusChange, conversionRate, parseFollowUpDate, parseListFilters,
+  assertNotClosed, assertOnlyEditableFields, assertStatusChange, conversionRate, findDuplicateLead, parseFollowUpDate, parseListFilters,
   parseManualStatus, parseNotes, parsePositiveId, parseProducts, parseSource, todayIST,
 } from "./lead.validation";
 
@@ -29,8 +29,9 @@ import {
 //                           otherwise every Leads API answers 403. Their leads
 //                           stay in place and remain visible to admin/manager.
 // Seeing a lead = being allowed to edit it and change its status. Moving a
-// lead is admin/manager only. Won is set only by creating a sale order from
-// the lead (createSalesOrderFromLead), in the same transaction as the order.
+// lead is admin/manager only. Won is set by hand, or by creating a sale order
+// from the lead (createSalesOrderFromLead) in the same transaction as the
+// order. Once a lead has its sale order it is closed.
 // ============================================================
 
 export interface Caller {
@@ -470,8 +471,8 @@ const findVisibleLead = async (caller: Caller, leadId: number, transaction?: Tra
   return lead;
 };
 
-const permissionsFor = (caller: Caller, lead: { status: string }) => {
-  const closed = lead.status === "won";
+const permissionsFor = (caller: Caller, lead: { status: string; salesOrderId: number | null }) => {
+  const closed = !!lead.salesOrderId;
   return {
     canEdit: !closed,
     canChangeStatus: !closed,
@@ -608,19 +609,35 @@ export const createLead = async (caller: Caller, body: any) => {
   const products = await loadProductsInCompany(caller, companyId, lines);
 
   const lead = await sequelize.transaction(async (transaction) => {
-    // Same customer + owner can't get two open leads, even from two
-    // simultaneous taps; a re-sent request (same requestKey) returns the first.
+    // Same customer + owner can't get two open leads for the same product,
+    // even from two simultaneous taps; a re-sent request (same requestKey) returns the first.
     await lockKeys([`lead:${companyId}:${customerId}:${ownerId}`, ...(requestKey ? [`lead-key:${companyId}:${requestKey}`] : [])], transaction);
     if (requestKey) {
       const same = await Lead.findOne({ where: { companyId, requestKey }, transaction });
       if (same) return { lead: same, replay: true };
     }
-    const open = await Lead.findOne({
+    const open = await Lead.findAll({
       where: { companyId, customerId, ownerId, status: OPEN_STATUSES },
+      order: [["id", "DESC"]],
       transaction,
     });
-    if (open) {
-      throw new ServiceError("This customer already has an open lead with the same owner", 409, { code: "DUPLICATE_OPEN_LEAD", leadId: open.id });
+    const openProducts = open.length ? await LeadProduct.findAll({ where: { leadId: open.map((l) => l.id) }, transaction }) : [];
+    const duplicate = findDuplicateLead(
+      lines.map((l) => l.productId),
+      open.map((l) => ({
+        id: l.id,
+        productIds: openProducts.filter((p) => p.leadId === l.id && p.productId != null).map((p) => Number(p.productId)),
+      }))
+    );
+    if (duplicate) {
+      const names = duplicate.sharedProductIds.map((id) => products.get(id)?.name).filter(Boolean).join(", ");
+      throw new ServiceError(
+        names
+          ? `This customer already has an open lead for ${names}. Edit that lead to change the quantity.`
+          : "This customer already has an open lead. Edit that lead, or add a different product to create a new one.",
+        409,
+        { code: "DUPLICATE_OPEN_LEAD", leadId: duplicate.leadId, productIds: duplicate.sharedProductIds }
+      );
     }
     const created = await Lead.create(
       { companyId, ownerId, customerId, createdBy: caller.userId, source, notes, nextFollowUpDate, status: "new", requestKey } as any,
@@ -654,7 +671,7 @@ export const updateLead = async (caller: Caller, leadId: number, body: any) => {
 
   await sequelize.transaction(async (transaction) => {
     const lead = await findVisibleLead(caller, leadId, transaction, true);
-    if (lead.status === "won") throw new ServiceError("This lead is Won (a sales order was created) and is closed", 409, { code: "LEAD_CLOSED" });
+    assertNotClosed(lead);
 
     const changed: Record<string, { from: any; to: any }> = {};
     for (const [k, v] of Object.entries(changes)) {
@@ -688,9 +705,10 @@ export const changeStatus = async (caller: Caller, leadId: number, body: any) =>
   const next = parseManualStatus(body?.status);
   await sequelize.transaction(async (transaction) => {
     const lead = await findVisibleLead(caller, leadId, transaction, true);
+    assertNotClosed(lead);
     assertStatusChange(lead.status, next);
     const prev = lead.status;
-    await lead.update({ status: next }, { transaction });
+    await lead.update({ status: next, wonAt: next === "won" ? new Date() : null }, { transaction });
     const note = parseNotes(body?.note);
     await addHistory(lead, "STATUS_CHANGE", caller.userId, prev, next, note ? { note } : null, transaction);
   });
@@ -706,7 +724,7 @@ export const moveLead = async (caller: Caller, leadId: number, body: any) => {
 
   const result = await sequelize.transaction(async (transaction) => {
     const lead = await findVisibleLead(caller, leadId, transaction, true);
-    if (lead.status === "won") throw new ServiceError("This lead is Won (a sales order was created) and is closed", 409, { code: "LEAD_CLOSED" });
+    assertNotClosed(lead);
     if (lead.ownerId === targetId) throw new ServiceError("The lead already belongs to this person", 400, { code: "SAME_OWNER" });
     const prevOwner = lead.ownerId;
     await lead.update({ ownerId: targetId }, { transaction });
@@ -856,8 +874,8 @@ export const exportLeads = async (caller: Caller, query: any): Promise<{ buffer:
 /** What the sale order form should start with: the client and the lead's items at today's prices. */
 export const getSalesOrderPrefill = async (caller: Caller, leadId: number) => {
   const details = await getLeadDetails(caller, leadId);
-  if (details.status === "won") {
-    throw new ServiceError("A sales order was already created from this lead", 409, { code: "LEAD_ALREADY_WON", salesOrderId: details.salesOrder?.id ?? null });
+  if (details.salesOrder) {
+    throw new ServiceError("A sales order was already created from this lead", 409, { code: "LEAD_ALREADY_WON", salesOrderId: details.salesOrder.id });
   }
   const c: any = details.customer ?? {};
   return {
@@ -901,9 +919,9 @@ export const createSalesOrderFromLead = async (caller: Caller, leadId: number, b
   const actor = { userId: caller.userId, role: caller.role };
   const result = await sequelize.transaction(async (transaction) => {
     // Row lock: a double tap or two people at once — the second waits, then
-    // sees the lead already Won and is refused; no second order is created.
+    // sees the lead already has its order and is refused; no second order is created.
     const lead = await findVisibleLead(caller, leadId, transaction, true);
-    if (lead.status === "won" || lead.salesOrderId) {
+    if (lead.salesOrderId) {
       throw new ServiceError("A sales order was already created from this lead", 409, { code: "LEAD_ALREADY_WON", salesOrderId: lead.salesOrderId });
     }
     const customer = await loadCustomerInCompany(caller, lead.companyId, lead.customerId, transaction);
@@ -936,8 +954,14 @@ export const createSalesOrderFromLead = async (caller: Caller, leadId: number, b
     await InventoryService.applySaleOrderStock(order, null, order.status, actor, transaction);
 
     const prev = lead.status;
-    await lead.update({ status: "won", salesOrderId: order.id, wonAt: new Date() }, { transaction });
-    await addHistory(lead, "STATUS_CHANGE", caller.userId, prev, "won", { salesOrderId: order.id, quotationNumber }, transaction);
+    await lead.update({ status: "won", salesOrderId: order.id, wonAt: lead.wonAt ?? new Date() }, { transaction });
+    if (prev === "won") {
+      // Already marked Won by hand: only the order is new.
+      await addHistory(lead, "UPDATED", caller.userId, null, "salesOrder",
+        { salesOrderId: order.id, quotationNumber, changes: { salesOrder: { from: null, to: quotationNumber } } }, transaction);
+    } else {
+      await addHistory(lead, "STATUS_CHANGE", caller.userId, prev, "won", { salesOrderId: order.id, quotationNumber }, transaction);
+    }
     return order;
   });
 
