@@ -135,10 +135,12 @@ test("lead edit: only products, notes, follow-up and source; customer/status/own
   throwsStatus(() => assertOnlyEditableFields({}), 400, /Nothing/);
 });
 
-test("duplicate lead: only when an open lead already has one of the products", () => {
+test("duplicate lead: only when open leads already have every product", () => {
   const open = [{ id: 2, productIds: [10, 11] }, { id: 1, productIds: [] }];
   assert.equal(findDuplicateLead([12], open), null);
-  assert.deepEqual(findDuplicateLead([12, 11], open), { leadId: 2, sharedProductIds: [11] });
+  assert.equal(findDuplicateLead([12, 11], open), null, "one new product is enough");
+  assert.deepEqual(findDuplicateLead([11], open), { leadId: 2, sharedProductIds: [11] });
+  assert.deepEqual(findDuplicateLead([10, 11], open), { leadId: 2, sharedProductIds: [10, 11] });
   assert.equal(findDuplicateLead([], []), null);
   assert.deepEqual(findDuplicateLead([], open), { leadId: 2, sharedProductIds: [] });
 });

@@ -131,15 +131,17 @@ export const parseManualStatus = (value: unknown): LeadStatus => {
 
 /**
  * Which open lead of the same customer + owner a new lead would duplicate:
- * the first one that already has one of its products. Different products →
- * null, a separate lead is fine. A new lead without products can't be told
- * apart, so any open lead counts.
+ * one that has its products already. If even one product isn't on any open
+ * lead → null, a separate lead is fine. A new lead without products can't be
+ * told apart, so any open lead counts.
  */
 export const findDuplicateLead = (
   productIds: number[],
   openLeads: { id: number; productIds: number[] }[]
 ): { leadId: number; sharedProductIds: number[] } | null => {
   if (!productIds.length) return openLeads.length ? { leadId: openLeads[0].id, sharedProductIds: [] } : null;
+  const taken = new Set(openLeads.flatMap((l) => l.productIds));
+  if (productIds.some((id) => !taken.has(id))) return null;
   for (const lead of openLeads) {
     const shared = productIds.filter((id) => lead.productIds.includes(id));
     if (shared.length) return { leadId: lead.id, sharedProductIds: shared };
