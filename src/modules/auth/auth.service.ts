@@ -17,6 +17,7 @@ import { createSession, rotateSession, revokeSession, revokeAllSessionsForUser }
 import { userHasPermission } from "../../config/checkPermission";
 import { getJobPersonalDetails } from "../shared/jobPersonalDetails";
 import { buildCelebrations } from "../birthday/celebrationInfo";
+import { leadsEnabledOrFalse } from "../lead/lead.access";
 import { parseJoiningDate, saveJoiningDate } from "../employeeProfile/joiningDate";
 
 // ============================================================
@@ -734,6 +735,8 @@ export const getProfile = async (userId: number, role: string, companyId: number
       (user as any).dataValues.dob,
       (user as any).dataValues.dateOfJoining
     );
+    // Leads module switch (admin sets it per employee) — false until enabled.
+    (user as any).dataValues.leadsEnabled = await leadsEnabledOrFalse(Number(userId));
   }
 
   const permissions: string[] = [];
