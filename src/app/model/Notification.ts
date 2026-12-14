@@ -7,7 +7,8 @@ export enum NotificationType {
   SYSTEM = "system",
   OTHER = "other",
   ANNOUNCEMENT = "announcement",
-  SUBSCRIPTION = "subscription"
+  SUBSCRIPTION = "subscription",
+  LEAD = "lead" // migration 0064_notification_type_lead
 }
 
 export class Notification extends Model {

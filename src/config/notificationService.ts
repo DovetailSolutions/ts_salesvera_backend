@@ -21,6 +21,14 @@ export const registerIo = (io: Server) => {
   _io = io;
 };
 
+// Sends a plain real-time event (no stored notification) to every open
+// socket of one user — e.g. "modules_updated" so the app re-reads which
+// modules (Leads) it should show. No-op before the socket server is up.
+export const emitToUser = (userId: number, event: string, payload: Record<string, any>): void => {
+  if (!_io) return;
+  _io.to(`user_${userId}`).emit(event, payload);
+};
+
 // Signs a user out of every open web tab / app right away (account
 // deactivated): tells their sockets why, then disconnects them. The socket
 // handshake refuses inactive users, so they can't reconnect.

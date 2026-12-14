@@ -73,6 +73,7 @@ const getCompanyOrgUserIds = async (userData: JwtPayload): Promise<number[]> => 
 };
 import { getISTDateString, formatISTTime } from "../../modules/shared/dateUtils";
 import { getJobPersonalDetails } from "../../modules/shared/jobPersonalDetails";
+import { leadsEnabledOrFalse } from "../../modules/lead/lead.access";
 import { buildCelebrations } from "../../modules/birthday/celebrationInfo";
 import {
   filesOf, photoUrlOf, getMeetingPhotoFlags, PHOTO_REQUIRED_META, MEETING_PHOTO_TYPES,
@@ -362,6 +363,8 @@ export const GetProfile = async (
     delete profile.otp;
     delete profile.otpExpiry;
     Object.assign(profile, await getJobPersonalDetails(loggedInId));
+    // Leads module switch — the app shows the Leads menu only when true.
+    profile.leadsEnabled = await leadsEnabledOrFalse(loggedInId);
     // Birthday + work anniversary (next date, days left, isToday).
     profile.celebrations = buildCelebrations(profile.dob, profile.dateOfJoining);
 

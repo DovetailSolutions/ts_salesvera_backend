@@ -3935,7 +3935,7 @@ export const downloadQuotationPdf = async (req: Request, res: Response) => {
 
 
 
-const generateQuotationNumber = async (): Promise<string> => {
+export const generateQuotationNumber = async (): Promise<string> => {
   const count = await Quotations.count();
   const serial = count + 1;
   return String(serial).padStart(10, '0');
