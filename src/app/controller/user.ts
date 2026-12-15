@@ -85,7 +85,7 @@ import { resolveChargedDays } from "../../modules/leave/leaveCharge";
 import * as AdminController from "./admin";
 import * as InventoryService from "../../modules/inventory/inventory.service";
 import { ServiceError } from "../../modules/shared/serviceError";
-import { findRootCompanyId, isTeamRootRole } from "../../modules/shared/rootCompany";
+import { findRootCompanyId, isTeamRootRole, resolveUserCompanyId } from "../../modules/shared/rootCompany";
 import { isValidCoordinate, isPlausibleLeg, getSalesPersonTravelSummary } from "../../modules/attendance/travelDistance.service";
 
 // Expense category for claiming a day's tracked mileage allowance. Its amount
@@ -2711,6 +2711,15 @@ export const addQuotation = async (req: Request, res: Response): Promise<void> =
 
     const quotationNumber = await generateQuotationNumber();
 
+    // FIX: the mobile app does not send companyId, so its orders were saved
+    // with company 0 and never matched the company's reports or sales
+    // targets. Use the company sent (if any), else the caller's own company
+    // (login token, else worked out from the user like at login).
+    const orderCompanyId =
+      Number(data.companyId) > 0 ? Number(data.companyId)
+      : Number((userData as any).companyId) > 0 ? Number((userData as any).companyId)
+      : (await resolveUserCompanyId(Number(userData.userId))) ?? 0;
+
     // ✅ Create quotation
     // Same transaction as its stock effect: creating a sale order takes the
     // stock of its stock-tracked items (modules/inventory), or nothing is
@@ -2720,7 +2729,7 @@ export const addQuotation = async (req: Request, res: Response): Promise<void> =
       const created = await Quotations.create({
         userId: Number(userData.userId),
         quotationNumber: quotationNumber,
-        companyId: data.companyId || 0,
+        companyId: orderCompanyId,
         customerName: data.customerName,
         referenceNumber: data.referenceNumber,
         quotation: data,
