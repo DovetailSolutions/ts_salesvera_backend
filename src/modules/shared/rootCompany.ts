@@ -49,3 +49,37 @@ export const findRootCompanyId = async (rootUserId: number | null | undefined): 
   });
   return owned ? Number(owned.id) : null;
 };
+
+/**
+ * The company a user belongs to, worked out the same way as at login:
+ * admin → company they administer · manager → company they manage ·
+ * employee → walk up the "created by" chain to the team root, then
+ * findRootCompanyId. Used where only a user id is known (e.g. repairing
+ * rows saved without a company).
+ */
+export const resolveUserCompanyId = async (userId: number | null | undefined): Promise<number | null> => {
+  if (!userId) return null;
+  const { sequelize } = await import("../../config/dbConnection");
+  const one = async (sql: string, id: number): Promise<any> =>
+    ((await sequelize.query(sql, { replacements: { id }, type: "SELECT" as any })) as any[])[0];
+
+  const user = await one(`SELECT "id", "role" FROM "users" WHERE "id" = :id`, Number(userId));
+  if (!user) return null;
+  if (user.role === "admin") return findRootCompanyId(user.id);
+  if (user.role === "manager") {
+    const c = await one(`SELECT "id" FROM "companies" WHERE "managerId" = :id ORDER BY "id" LIMIT 1`, user.id);
+    if (c) return Number(c.id);
+  }
+  let current = user;
+  for (let hop = 0; hop < 20; hop++) {
+    const creator = await one(
+      `SELECT u."id", u."role" FROM "UserCreators" uc JOIN "users" u ON u."id" = uc."created_by_user_id"
+        WHERE uc."user_id" = :id ORDER BY uc."created_by_user_id" LIMIT 1`,
+      current.id
+    );
+    if (!creator) return isTeamRootRole(current.role) ? findRootCompanyId(current.id) : null;
+    if (isTeamRootRole(creator.role)) return findRootCompanyId(creator.id);
+    current = creator;
+  }
+  return null;
+};
