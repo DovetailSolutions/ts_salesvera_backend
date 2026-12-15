@@ -9,6 +9,7 @@ export class Message extends Model {
   public mediaType!: string | null;
   public fileName!: string | null;
   public replyTo!: number | null;
+  public isForwarded!: boolean;
   public status!: "seen" |"unseen"
   // When the sender last edited the text; null if never edited.
   public editedAt!: Date | null;
@@ -49,6 +50,12 @@ export class Message extends Model {
         replyTo: {
           type: DataTypes.INTEGER,
           allowNull: true,
+        },
+        // WhatsApp-style "Forwarded" label (migration 0071).
+        isForwarded: {
+          type: DataTypes.BOOLEAN,
+          allowNull: false,
+          defaultValue: false,
         },
          status: {
           type: DataTypes.ENUM("seen", "unseen"),

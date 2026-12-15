@@ -159,6 +159,14 @@ export const PERMISSION_SEEDS = [
   { module: "lead", action: "update", description: "Edit leads, change their status and create a sales order from a lead" },
   { module: "lead", action: "move",   description: "Move a lead to another owner (admin and manager only)" },
   { module: "lead", action: "export", description: "Export leads to Excel (admin and manager only)" },
+
+  // ── Sales Target (modules/salesTarget) — backfilled by migration 0068:
+  // owners/admins all four, managers view + export (create/update for a
+  // manager is an explicit grant), employees view (own target, app only). ─────
+  { module: "sales-target", action: "view",   description: "View sales targets and achievement (employees: only their own)" },
+  { module: "sales-target", action: "create", description: "Create and assign sales targets (managers: only to their own team)" },
+  { module: "sales-target", action: "update", description: "Edit or cancel sales targets (managers: only targets they created)" },
+  { module: "sales-target", action: "export", description: "Export sales target reports to Excel" },
 ];
 
 export const seedPermissions = async (): Promise<void> => {
