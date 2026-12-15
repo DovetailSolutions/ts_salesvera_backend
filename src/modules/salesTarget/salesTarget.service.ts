@@ -3,12 +3,14 @@ import { QueryTypes, Transaction } from "sequelize";
 import { sequelize } from "../../config/dbConnection";
 import { userHasPermission } from "../../config/checkPermission";
 import { ServiceError } from "../shared/serviceError";
-import { getCompanyScopedChildUserIds, getDirectCreator } from "../shared/userHierarchy";
+// The level-batched team walk (same result as getCompanyScopedChildUserIds,
+// one query per hierarchy level instead of one per user).
+import { getCompanyScopedChildUserIdsFast as getCompanyScopedChildUserIds, getDirectCreator } from "../shared/userHierarchy";
 import { resolveCompanyEmployeeIds } from "../shared/companyAccess";
-import { orderValueSql, QUALIFYING_ORDER_STATUSES } from "../shared/saleOrderValue";
+import { orderValueSql } from "../shared/saleOrderValue";
 import {
   AssignmentType, PROGRESS_STATUSES, PERIOD_TYPES, ProgressStatus, TargetInput,
-  computeProgress, istToday, parseDay, parseTargetInput, rangesOverlap,
+  computeProgress, istToday, parseDay, parseTargetInput, rangesOverlap, periodRange, periodKeyOf, periodLabelOf, isoWeekKey, fyQuarterKey,
 } from "./salesTarget.rules";
 
 // ============================================================
@@ -109,8 +111,9 @@ export const getMyAccess = async (caller: Caller) => {
 };
 
 export const SALES_DEFINITION =
-  "Achieved sales = accepted sale orders dated inside the target period (IST), credited to the order's owner. " +
-  "Amount = order total after discounts, before GST. Drafts, sent, rejected, cancelled and deleted orders, leads and quotations that are not accepted never count.";
+  "Achieved = sale orders created in the target period (IST order date) minus orders cancelled, credited to the order's owner. " +
+  "Amount = order total after discounts, before GST. An order counts as soon as it is created; a cancelled, rejected or deleted order is taken off again. " +
+  "If an order is cancelled after its period has ended, that closed period does not change: the amount comes off the person's current target of the same period type. Leads never count.";
 
 // ── People & scope ───────────────────────────────────────────────────────
 
@@ -197,21 +200,71 @@ export const normalizeRow = (r: any): TargetRow => ({
   createdBy: Number(r.createdBy),
 });
 
-/**
- * The qualifying-order condition, written once. Used by every query that
- * counts sales for a target (aliases: q = quotations, t = a row with
- * owner / s / e / c = owner id, start day, end day, company id).
- */
-export const ELIGIBLE_ORDER_SQL = `
-      q."userId" = t.owner
-  AND q."companyId" = t.c
-  AND q."status" IN (${QUALIFYING_ORDER_STATUSES.map((s) => `'${s}'`).join(", ")})
-  AND (q."createdAt" AT TIME ZONE 'Asia/Kolkata')::date BETWEEN t.s AND t.e
-  AND NOT EXISTS (
+// ── Which orders count (spec: "Sales target workflow") ─────────────────
+//
+// An order counts as soon as it is created (draft, sent, imported or
+// accepted). Cancelling it (also rejected / deleted) takes it off again.
+// A period that has ended is locked: an order cancelled AFTER its target's
+// period ended still counts there, and instead comes off the person's
+// current target of the same period type (DEDUCTED_ORDER_SQL).
+//
+// Aliases: q = quotations, t = a row with owner / s / e / c (owner id, start
+// day, end day, company id) and, for deductions, tid (the target id).
+export const COUNTED_ORDER_STATUSES = ["draft", "imported", "sent", "accepted"] as const;
+export const CLOSED_ORDER_STATUSES = ["cancelled", "rejected", "deleted"] as const;
+const list = (xs: readonly string[]) => xs.map((x) => `'${x}'`).join(", ");
+
+/** The order's IST order date. */
+export const ORDER_DAY_SQL = `(q."createdAt" AT TIME ZONE 'Asia/Kolkata')::date`;
+/** The IST day it was cancelled: the cancel feature's own timestamp, else when the row last changed. */
+export const CLOSED_DAY_SQL = `(COALESCE(
+    CASE WHEN (q."quotation"->>'cancelledAt') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T' THEN (q."quotation"->>'cancelledAt')::timestamptz END,
+    q."updatedAt") AT TIME ZONE 'Asia/Kolkata')::date`;
+
+const SAME_OWNER_SQL = `q."userId" = t.owner AND q."companyId" = t.c`;
+// A Tally re-import of the same document (same guid) counts once.
+const NOT_A_DUPLICATE_SQL = `NOT EXISTS (
     SELECT 1 FROM "quotations" d
      WHERE q."guid" IS NOT NULL AND q."guid" <> '' AND d."guid" = q."guid" AND d."id" < q."id"
-       AND d."companyId" = q."companyId" AND d."status" IN (${QUALIFYING_ORDER_STATUSES.map((s) => `'${s}'`).join(", ")})
+       AND d."companyId" = q."companyId" AND d."status" IN (${list(COUNTED_ORDER_STATUSES)})
   )`;
+
+/** Orders credited to a target: created in its period, and not cancelled before the period ended. */
+export const ELIGIBLE_ORDER_SQL = `
+      ${SAME_OWNER_SQL}
+  AND ${ORDER_DAY_SQL} BETWEEN t.s AND t.e
+  AND (q."status" IN (${list(COUNTED_ORDER_STATUSES)})
+       OR (q."status" IN (${list(CLOSED_ORDER_STATUSES)}) AND ${CLOSED_DAY_SQL} > t.e))
+  AND ${NOT_A_DUPLICATE_SQL}`;
+
+/** Orders created in the period and cancelled before it ended: shown struck through, not counted. */
+export const CANCELLED_IN_PERIOD_SQL = `
+      ${SAME_OWNER_SQL}
+  AND ${ORDER_DAY_SQL} BETWEEN t.s AND t.e
+  AND q."status" IN (${list(CLOSED_ORDER_STATUSES)}) AND ${CLOSED_DAY_SQL} <= t.e
+  AND ${NOT_A_DUPLICATE_SQL}`;
+
+/**
+ * Orders taken OFF a target: cancelled during its period, but counted in an
+ * earlier, already ended target of the same person (or team) and period type.
+ * That locked target keeps the order; this one loses its amount.
+ */
+export const DEDUCTED_ORDER_SQL = `
+      ${SAME_OWNER_SQL}
+  AND q."status" IN (${list(CLOSED_ORDER_STATUSES)})
+  AND ${CLOSED_DAY_SQL} BETWEEN t.s AND t.e
+  AND ${ORDER_DAY_SQL} < t.s
+  AND EXISTS (
+    SELECT 1 FROM "sales_targets" cur
+      JOIN "sales_targets" x
+        ON x."companyId" = cur."companyId" AND x."periodType" = cur."periodType" AND x."assignmentType" = cur."assignmentType"
+       AND x."employeeId" IS NOT DISTINCT FROM cur."employeeId" AND x."teamManagerId" IS NOT DISTINCT FROM cur."teamManagerId"
+       AND x."status" = 'active' AND x."id" <> cur."id"
+     WHERE cur."id" = t.tid
+       AND ${ORDER_DAY_SQL} BETWEEN x."startDate" AND x."endDate"
+       AND x."endDate" < ${CLOSED_DAY_SQL}
+  )
+  AND ${NOT_A_DUPLICATE_SQL}`;
 
 /** The owners whose sale orders count for a target. */
 export const ownersOf = async (target: TargetRow, cacheKey?: object): Promise<number[]> =>
@@ -222,7 +275,11 @@ export const ownersOf = async (target: TargetRow, cacheKey?: object): Promise<nu
       : [];
 
 /** unnest() source of (tid, owner, s, e, c) rows for many targets at once. */
-export const targetOwnerSource = async (targets: TargetRow[], replacements: Record<string, any>, cacheKey?: object) => {
+export const targetOwnerSource = async (targets: TargetRow[], replacements: Record<string, any>, cacheKey: object = {}) => {
+  // Walk each team once, all teams at the same time (results are cached on cacheKey).
+  const teams = new Map<string, TargetRow>();
+  targets.forEach((t) => { if (t.assignmentType === "team" && t.teamManagerId) teams.set(`${t.teamManagerId}:${t.companyId}`, t); });
+  await Promise.all(Array.from(teams.values()).map((t) => ownersOf(t, cacheKey)));
   const tids: number[] = [];
   const owners: number[] = [];
   const starts: string[] = [];
@@ -250,11 +307,15 @@ export const achievementsOf = async (targets: TargetRow[], transaction?: Transac
   const cacheKey = {};
   const source = await targetOwnerSource(targets, replacements, cacheKey);
   if (!source) return out;
+  // Credited orders minus orders cancelled late (after their own period ended).
   const rows: any[] = await sequelize.query(
-    `SELECT t.tid, COUNT(DISTINCT q."id")::int AS "orders", COALESCE(SUM(${orderValueSql("q")}), 0)::float AS "amount"
-       FROM ${source}
-       JOIN "quotations" q ON ${ELIGIBLE_ORDER_SQL}
-      GROUP BY t.tid`,
+    `SELECT tid, SUM("orders")::int AS "orders", SUM("amount")::float AS "amount" FROM (
+       SELECT t.tid, COUNT(DISTINCT q."id") AS "orders", COALESCE(SUM(${orderValueSql("q")}), 0) AS "amount"
+         FROM ${source} JOIN "quotations" q ON ${ELIGIBLE_ORDER_SQL} GROUP BY t.tid
+       UNION ALL
+       SELECT t.tid, -COUNT(DISTINCT q."id"), -COALESCE(SUM(${orderValueSql("q")}), 0)
+         FROM ${source} JOIN "quotations" q ON ${DEDUCTED_ORDER_SQL} GROUP BY t.tid
+     ) a GROUP BY tid`,
     { replacements, type: QueryTypes.SELECT, transaction }
   );
   rows.forEach((r) => out.set(Number(r.tid), { amount: Number(r.amount) || 0, orders: Number(r.orders) || 0 }));
@@ -299,6 +360,9 @@ export const serialize = async (targets: TargetRow[], today = istToday()) => {
       periodType: t.periodType,
       startDate: t.startDate,
       endDate: t.endDate,
+      periodKey: periodKeyOf(t.periodType, t.startDate),
+      periodLabel: periodLabelOf(t.periodType, t.startDate, t.endDate),
+      locked: t.endDate < today, // the period has ended: the target no longer changes
       assignmentType: t.assignmentType,
       employee: t.employeeId ? assignee : null,
       team: t.teamManagerId ? { manager: assignee, label: `${assignee?.name ?? "Manager"}'s team` } : null,
@@ -341,26 +405,26 @@ export interface ListFilters {
 
 const optId = (v: any, label: string) => (v === undefined || v === null || v === "" ? null : parseId(v, label));
 
-/** Period filter: ?period=2026-12 | 2026-Q4 | 2026, or ?from&to (IST days). */
+/** Period filter: ?period=2026-W51 | 2026-12 | 2026-Q3 (financial year) | 2026, or ?from&to (IST days). */
 export const parseWindow = (q: any): { from: string | null; to: string | null } => {
   const period = String(q?.period ?? "").trim().toUpperCase();
   if (period) {
+    if (/^\d{4}-W\d{1,2}$/.test(period)) {
+      const r = periodRange("weekly", period);
+      return { from: r.startDate, to: r.endDate };
+    }
+    if (/^(FY)?\d{4}-Q[1-4]$/.test(period)) {
+      const r = periodRange("quarterly", period);
+      return { from: r.startDate, to: r.endDate };
+    }
     if (/^\d{4}-\d{2}$/.test(period)) {
       const [y, m] = period.split("-").map(Number);
       if (m < 1 || m > 12) throw new ServiceError("period month must be 01-12", 400, { field: "period" });
       const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
       return { from: `${period}-01`, to: `${period}-${String(last).padStart(2, "0")}` };
     }
-    const qm = /^(\d{4})-Q([1-4])$/.exec(period);
-    if (qm) {
-      const y = Number(qm[1]);
-      const first = (Number(qm[2]) - 1) * 3 + 1;
-      const lastMonth = first + 2;
-      const last = new Date(Date.UTC(y, lastMonth, 0)).getUTCDate();
-      return { from: `${y}-${String(first).padStart(2, "0")}-01`, to: `${y}-${String(lastMonth).padStart(2, "0")}-${String(last).padStart(2, "0")}` };
-    }
     if (/^\d{4}$/.test(period)) return { from: `${period}-01-01`, to: `${period}-12-31` };
-    throw new ServiceError("period must look like 2026-12, 2026-Q4 or 2026", 400, { field: "period" });
+    throw new ServiceError("period must look like 2026-W51, 2026-12, 2026-Q3 or 2026", 400, { field: "period" });
   }
   const from = q?.from ? parseDay(q.from, "from") : null;
   const to = q?.to ? parseDay(q.to, "to") : null;
@@ -458,41 +522,79 @@ export const getTargetDetails = async (caller: Caller, id: number) => {
   return { ...row, permissions: perms, definition: SALES_DEFINITION };
 };
 
-/** Qualifying sale orders of a target (live), with the owner of each. */
+/**
+ * GET /:id/orders — the target's orders and cancellations (live):
+ *   counted     created in the period, counts (+amount)
+ *   cancelled   created in the period, cancelled before it ended: shown
+ *               struck through, does not count
+ *   deducted    an older order cancelled during this period, after its own
+ *               (locked) period ended: taken off this target (−amount)
+ * An order cancelled after THIS target's period ended stays counted here
+ * (cancelled: true, counted: true) — a locked period never changes.
+ */
 export const getTargetOrders = async (caller: Caller, id: number, query: any = {}) => {
   const target = await findVisibleTarget(caller, id);
   const replacements: Record<string, any> = {};
   const source = await targetOwnerSource([target], replacements);
   const limit = Math.min(200, Math.max(1, Math.floor(Number(query.limit)) || 50));
   const page = Math.max(1, Math.floor(Number(query.page)) || 1);
-  if (!source) return { items: [], pagination: { page, limit, total: 0, totalPages: 0 } };
-  const base = `FROM ${source} JOIN "quotations" q ON ${ELIGIBLE_ORDER_SQL} JOIN "users" ou ON ou."id" = q."userId"`;
-  const [rows, [count]]: [any[], any[]] = await Promise.all([
+  const empty = { counted: 0, countedAmount: 0, cancelled: 0, cancelledAmount: 0, deducted: 0, deductedAmount: 0 };
+  if (!source) return { items: [], summary: empty, pagination: { page, limit, total: 0, totalPages: 0 } };
+  const cols = `q."id", q."quotationNumber", q."customerName", q."status", q."createdAt", q."userId",
+                ${ORDER_DAY_SQL} AS "orderDate", ${orderValueSql("q")}::float AS "amount",
+                CASE WHEN q."status" IN (${list(CLOSED_ORDER_STATUSES)}) THEN ${CLOSED_DAY_SQL} END AS "cancelledOn",
+                COALESCE(q."quotation"->>'leadId', q."quotation"->'quotation'->>'leadId') AS "leadId"`;
+  const union = `
+    SELECT ${cols}, 'counted' AS "kind", ${ORDER_DAY_SQL} AS "eventDate" FROM ${source} JOIN "quotations" q ON ${ELIGIBLE_ORDER_SQL}
+    UNION ALL
+    SELECT ${cols}, 'cancelled', ${CLOSED_DAY_SQL} FROM ${source} JOIN "quotations" q ON ${CANCELLED_IN_PERIOD_SQL}
+    UNION ALL
+    SELECT ${cols}, 'deducted', ${CLOSED_DAY_SQL} FROM ${source} JOIN "quotations" q ON ${DEDUCTED_ORDER_SQL}`;
+  const [rows, sums]: [any[], any[]] = await Promise.all([
     sequelize.query(
-      `SELECT q."id", q."quotationNumber", q."customerName", q."status", q."createdAt", q."userId",
-              (q."createdAt" AT TIME ZONE 'Asia/Kolkata')::date AS "orderDate",
-              ${orderValueSql("q")}::float AS "amount",
-              COALESCE(q."quotation"->>'leadId', q."quotation"->'quotation'->>'leadId') AS "leadId",
-              ou."firstName", ou."lastName", ou."email"
-         ${base}
-        ORDER BY q."createdAt" DESC, q."id" DESC
+      `SELECT o.*, ou."firstName", ou."lastName", ou."email"
+         FROM (${union}) o JOIN "users" ou ON ou."id" = o."userId"
+        ORDER BY o."eventDate" DESC, o."createdAt" DESC, o."id" DESC
         LIMIT :limit OFFSET :offset`,
       { replacements: { ...replacements, limit, offset: (page - 1) * limit }, type: QueryTypes.SELECT }
     ),
-    sequelize.query(`SELECT COUNT(DISTINCT q."id")::int AS "total" ${base}`, { replacements, type: QueryTypes.SELECT }),
+    sequelize.query(`SELECT o."kind", COUNT(*)::int AS "n", COALESCE(SUM(o."amount"), 0)::float AS "amount" FROM (${union}) o GROUP BY o."kind"`, { replacements, type: QueryTypes.SELECT }),
   ]);
-  const total = Number(count?.total) || 0;
+  const r2 = (n: any) => Math.round((Number(n) || 0) * 100) / 100;
+  const sum = (k: string) => sums.find((x) => x.kind === k) ?? { n: 0, amount: 0 };
+  const summary = {
+    counted: Number(sum("counted").n), countedAmount: r2(sum("counted").amount),
+    cancelled: Number(sum("cancelled").n), cancelledAmount: r2(sum("cancelled").amount),
+    deducted: Number(sum("deducted").n), deductedAmount: r2(sum("deducted").amount),
+  };
+  const total = summary.counted + summary.cancelled + summary.deducted;
   return {
-    items: rows.map((r) => ({
-      id: Number(r.id),
-      number: r.quotationNumber,
-      customerName: r.customerName,
-      status: r.status,
-      orderDate: asDay(r.orderDate),
-      amount: Math.round((Number(r.amount) || 0) * 100) / 100,
-      leadId: r.leadId ? Number(r.leadId) : null,
-      owner: { id: Number(r.userId), name: fullName(r), email: r.email },
-    })),
+    items: rows.map((r) => {
+      const amount = r2(r.amount);
+      const kind = r.kind as "counted" | "cancelled" | "deducted";
+      const cancelled = r.cancelledOn !== null && r.cancelledOn !== undefined;
+      return {
+        id: Number(r.id),
+        number: r.quotationNumber,
+        customerName: r.customerName,
+        status: r.status,
+        orderDate: asDay(r.orderDate),
+        amount,
+        kind,
+        counted: kind === "counted",
+        cancelled, // show struck through
+        cancelledOn: cancelled ? asDay(r.cancelledOn) : null,
+        countedAmount: kind === "counted" ? amount : kind === "deducted" ? -amount : 0,
+        note:
+          kind === "cancelled" ? "Cancelled — not counted"
+          : kind === "deducted" ? "Cancelled after its own period ended — taken off this target"
+          : cancelled ? "Cancelled after this period ended — still counted here (period locked)"
+          : null,
+        leadId: r.leadId ? Number(r.leadId) : null,
+        owner: { id: Number(r.userId), name: fullName(r), email: r.email },
+      };
+    }),
+    summary,
     pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
   };
 };
@@ -747,6 +849,60 @@ export const getAssigneeOptions = async (caller: Caller) => {
   return {
     employees: sorted.map((u) => person(u)),
     teams: managers.map((m, i) => ({ managerId: Number(m.id), label: `${fullName(m)}'s team`, manager: person(m), members: teamSizes[i] })),
+  };
+};
+
+/**
+ * GET /sales-targets/options/filters — what the dashboard filters offer the
+ * caller (admin: the company; manager: their own team): period types, ready
+ * period choices with labels, branches and teams. Employees: 403.
+ */
+export const getFilterOptions = async (caller: Caller) => {
+  if (isEmployee(caller)) throw new ServiceError("Employees can only see their own target", 403);
+  const companyId = companyOf(caller);
+  const people = await peopleInScope(caller);
+  const [branches, managers]: [any[], any[]] = people.length
+    ? await Promise.all([
+        sequelize.query(
+          `SELECT b."id", b."branchName" AS "name" FROM "branches" b
+            WHERE b."companyId" = :companyId ${isAdmin(caller) ? "" : `AND b."id" IN (SELECT u."branchId" FROM "users" u WHERE u."id" IN (:people))`}
+            ORDER BY b."branchName"`,
+          { replacements: { companyId, people }, type: QueryTypes.SELECT }
+        ),
+        sequelize.query(
+          `SELECT u."id", u."firstName", u."lastName", u."email" FROM "users" u
+            WHERE u."id" IN (:people) AND u."role" = 'manager' AND u."status" = 'active'
+            ORDER BY u."firstName", u."lastName"`,
+          { replacements: { people }, type: QueryTypes.SELECT }
+        ),
+      ])
+    : [[], []];
+  const sizes = await Promise.all(managers.map(async (m) => (await teamMembers(Number(m.id), companyId)).length - 1));
+  const today = istToday();
+  const shiftDays = (day: string, n: number) => new Date(Date.parse(`${day}T00:00:00Z`) + n * 86400000).toISOString().slice(0, 10);
+  const prevMonth = (() => { const [y, m] = today.split("-").map(Number); return m === 1 ? `${y - 1}-12` : `${y}-${String(m - 1).padStart(2, "0")}`; })();
+  const choice = (periodType: "weekly" | "monthly" | "quarterly" | "yearly", key: string, name: string) => {
+    const r = periodRange(periodType, key);
+    return { periodType, period: key, name, label: periodLabelOf(periodType, r.startDate, r.endDate), from: r.startDate, to: r.endDate };
+  };
+  const thisQ = fyQuarterKey(today);
+  const prevQ = fyQuarterKey(shiftDays(periodRange("quarterly", thisQ).startDate, -1));
+  return {
+    periodTypes: [
+      { value: "weekly", label: "Weekly" }, { value: "monthly", label: "Monthly" }, { value: "quarterly", label: "Quarterly" },
+      { value: "yearly", label: "Yearly" }, { value: "custom", label: "Custom" },
+    ],
+    periods: [
+      choice("weekly", isoWeekKey(today), "This week"),
+      choice("weekly", isoWeekKey(shiftDays(today, -7)), "Last week"),
+      choice("monthly", today.slice(0, 7), "This month"),
+      choice("monthly", prevMonth, "Last month"),
+      choice("quarterly", thisQ, "This quarter"),
+      choice("quarterly", prevQ, "Last quarter"),
+      choice("yearly", today.slice(0, 4), "This year"),
+    ],
+    branches: branches.map((b) => ({ id: Number(b.id), name: b.name })),
+    teams: managers.map((m, i) => ({ managerId: Number(m.id), label: `${fullName(m)}'s team`, members: sizes[i] })),
   };
 };
 

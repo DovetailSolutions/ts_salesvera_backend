@@ -147,7 +147,7 @@ test("B3 monthly / quarterly / yearly from a period key", async () => {
   const m = await mk(S.admin, { name: "B3m", periodType: "monthly", period: "2032-02", targetAmount: 1, employeeIds: [S.neha.id] });
   assert.equal(m.data.targets[0].startDate, "2032-02-01"); assert.equal(m.data.targets[0].endDate, "2032-02-29");
   const q = await mk(S.admin, { name: "B3q", periodType: "quarterly", period: "2032-Q2", targetAmount: 1, employeeIds: [S.neha.id] });
-  assert.equal(q.data.targets[0].endDate, "2032-06-30");
+  assert.equal(q.data.targets[0].startDate, "2032-07-01"); assert.equal(q.data.targets[0].endDate, "2032-09-30"); // FY Q2 = Jul–Sep
   const y = await mk(S.admin, { name: "B3y", periodType: "yearly", period: "2033", targetAmount: 1, employeeIds: [S.neha.id] });
   assert.equal(y.data.targets[0].startDate, "2033-01-01");
 });
@@ -177,7 +177,7 @@ test("B6 validation errors (400) and nothing is created", async () => {
     [{ name: "x", ...w, targetAmount: 0, targetOrderCount: 0, employeeIds: [S.neha.id] }, /Set a target/i],
     [{ name: "x", periodType: "custom", startDate: "2031-05-10", endDate: "2031-05-01", targetAmount: 1, employeeIds: [S.neha.id] }, /on or after/i],
     [{ name: "x", periodType: "custom", startDate: "2031-02-30", endDate: "2031-03-01", targetAmount: 1, employeeIds: [S.neha.id] }, /real date|YYYY/i],
-    [{ name: "x", periodType: "weekly", targetAmount: 1, employeeIds: [S.neha.id] }, /periodType/i],
+    [{ name: "x", periodType: "fortnightly", targetAmount: 1, employeeIds: [S.neha.id] }, /periodType/i],
     [{ name: "x", ...w, targetAmount: 1, employeeIds: [] }, /at least one/i],
     [{ name: "x", ...w, targetAmount: 1, employeeIds: [999999999] }, /active/i],
   ];
@@ -365,7 +365,7 @@ const waitFor = async (fn, ms = 4000) => {
   return last;
 };
 
-test("F1 a draft order does not count; accepting it counts (amount before GST, 1 order); ledger credited", async (t) => {
+test("F1 an order counts as soon as it is created (draft); accepting it changes nothing (amount before GST, 1 order)", async (t) => {
   const today = istToday();
   // A custom target covering today only, for the employee (unique per run: custom periods are only used by tests).
   const created = await call("POST", "/admin/sales-targets", S.admin, { name: `${RUN} F1`, periodType: "custom", startDate: today, endDate: today, targetAmount: 1, targetOrderCount: 1000, employeeIds: [S.neha.id] });
@@ -378,9 +378,10 @@ test("F1 a draft order does not count; accepting it counts (amount before GST, 1
   const made = await makeOrder();
   if (made.blocked) return t.skip(`BLOCKED: ${made.blocked}`);
   S.F1order = made;
+  // Spec: "Orders add to the employee's achievement as soon as they are created".
   const draft = (await call("GET", `/admin/sales-targets/${S.F1.id}`, S.admin)).data;
-  assert.equal(draft.achievedAmount, base.achievedAmount, "draft never counts");
-  assert.equal(draft.achievedOrders, base.achievedOrders);
+  assert.equal(Math.round((draft.achievedAmount - base.achievedAmount) * 100) / 100, made.value, "a new (draft) order counts");
+  assert.equal(draft.achievedOrders - base.achievedOrders, 1);
 
   const acc = await setOrder(made.order.id, "accepted");
   if (acc.status !== 200) return t.skip(`BLOCKED: accepting the order failed: ${acc.status} ${acc.body?.message}`);
@@ -421,7 +422,9 @@ test("F4 cancelling the order removes it from achievement", async (t) => {
   assert.equal(Math.round((before.achievedAmount - after.achievedAmount) * 100) / 100, S.F1order.value);
   assert.equal(before.achievedOrders - after.achievedOrders, 1);
   const orders = await call("GET", `/admin/sales-targets/${S.F1.id}/orders?limit=200`, S.admin);
-  assert.ok(!orders.data.items.some((x) => x.id === S.F1order.order.id));
+  // Still listed, struck through: cancelled inside the period, not counted.
+  const row = orders.data.items.find((x) => x.id === S.F1order.order.id);
+  assert.ok(row && row.kind === "cancelled" && row.cancelled === true && row.countedAmount === 0, "cancelled order listed as cancelled");
   // Ledger: recalc reports it reversed (or it already was via the hook).
   const rc = await call("POST", `/admin/sales-targets/${S.F1.id}/recalculate`, S.admin); ok(rc);
   assert.equal(rc.data.credited, 0);
@@ -429,9 +432,10 @@ test("F4 cancelling the order removes it from achievement", async (t) => {
 
 test("F5 a rejected order never counts", async (t) => {
   if (!S.F1) return t.skip("BLOCKED: depends on F1");
+  // Measured before the order exists: a new order counts at once, and rejecting it takes it off again.
+  const before = (await call("GET", `/admin/sales-targets/${S.F1.id}`, S.admin)).data;
   const made = await makeOrder();
   if (made.blocked) return t.skip(`BLOCKED: ${made.blocked}`);
-  const before = (await call("GET", `/admin/sales-targets/${S.F1.id}`, S.admin)).data;
   const r = await setOrder(made.order.id, "rejected");
   if (r.status !== 200) return t.skip(`BLOCKED: reject failed ${r.status}`);
   const after = (await call("GET", `/admin/sales-targets/${S.F1.id}`, S.admin)).data;

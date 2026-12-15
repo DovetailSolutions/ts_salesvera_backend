@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   parseDay, periodRange, daysInclusive, rangesOverlap, parseTargetInput, computeProgress, istToday,
+  isoWeekKey, fyQuarterKey, periodKeyOf, periodLabelOf,
 } from "../../src/modules/salesTarget/salesTarget.rules";
 
 const throws400 = (fn: () => unknown, re?: RegExp, status = 400) =>
@@ -30,8 +31,11 @@ test("U2 periodRange: months end on their last day (28/29/30/31), quarters and y
   assert.deepEqual(periodRange("monthly", "2028-02"), { startDate: "2028-02-01", endDate: "2028-02-29" });
   assert.deepEqual(periodRange("monthly", "2026-04"), { startDate: "2026-04-01", endDate: "2026-04-30" });
   assert.deepEqual(periodRange("monthly", "2026-12"), { startDate: "2026-12-01", endDate: "2026-12-31" });
-  assert.deepEqual(periodRange("quarterly", "2026-q1"), { startDate: "2026-01-01", endDate: "2026-03-31" });
-  assert.deepEqual(periodRange("quarterly", "2026-Q4"), { startDate: "2026-10-01", endDate: "2026-12-31" });
+  // Financial-year quarters (spec): Q1 = Apr–Jun, …, Q4 = Jan–Mar of the next calendar year.
+  assert.deepEqual(periodRange("quarterly", "2026-q1"), { startDate: "2026-04-01", endDate: "2026-06-30" });
+  assert.deepEqual(periodRange("quarterly", "2026-Q3"), { startDate: "2026-10-01", endDate: "2026-12-31" });
+  assert.deepEqual(periodRange("quarterly", "2026-Q4"), { startDate: "2027-01-01", endDate: "2027-03-31" });
+  assert.deepEqual(periodRange("quarterly", "FY2027-Q4"), { startDate: "2028-01-01", endDate: "2028-03-31" });
   assert.deepEqual(periodRange("yearly", "2028"), { startDate: "2028-01-01", endDate: "2028-12-31" });
   throws400(() => periodRange("monthly", "2026-13"));
   throws400(() => periodRange("quarterly", "2026-Q5"));
@@ -61,7 +65,7 @@ test("U5 a valid amount target; type is derived from what is set", () => {
 });
 
 test("U6 period key instead of dates", () => {
-  const t = parseTargetInput({ name: "Q", periodType: "quarterly", period: "2027-Q1", targetOrderCount: 5 });
+  const t = parseTargetInput({ name: "Q", periodType: "quarterly", period: "2026-Q4", targetOrderCount: 5 });
   assert.equal(t.startDate, "2027-01-01");
   assert.equal(t.endDate, "2027-03-31");
 });
@@ -74,7 +78,6 @@ test("U7 validation: name, negative values, dates, nothing to measure", () => {
   throws400(() => parseTargetInput({ ...base, startDate: "2026-12-40" }), /real date|YYYY-MM-DD/);
   throws400(() => parseTargetInput({ ...base, startDate: "2026-12-10", endDate: "2026-12-09" }), /on or after/);
   throws400(() => parseTargetInput({ ...base, targetAmount: 0 }), /Set a target sales amount/); // F6: 0 alone measures nothing
-  throws400(() => parseTargetInput({ ...base, periodType: "weekly" }), /periodType/);
   throws400(() => parseTargetInput({ name: "x", periodType: "custom", targetAmount: 5 }), /required/);
 });
 
@@ -149,4 +152,35 @@ test("U14 days: total, elapsed, remaining (month end, inclusive)", () => {
 
 test("U15 a cancelled target is Cancelled whatever its numbers", () => {
   assert.equal(computeProgress({ ...dec, status: "cancelled" }, { amount: 999999, orders: 99 }, "2026-12-15").status, "cancelled");
+});
+
+test("U20 weekly targets: ISO weeks run Monday to Sunday", () => {
+  assert.deepEqual(periodRange("weekly", "2026-W51"), { startDate: "2026-12-14", endDate: "2026-12-20" });
+  assert.deepEqual(periodRange("weekly", "2026-w1"), { startDate: "2025-12-29", endDate: "2026-01-04" }); // week 1 holds 4 Jan
+  assert.deepEqual(periodRange("weekly", "2026-W53"), { startDate: "2026-12-28", endDate: "2027-01-03" });
+  throws400(() => periodRange("weekly", "2025-W53")); // 2025 has 52 weeks
+  throws400(() => periodRange("weekly", "2026-12"));
+  assert.equal(isoWeekKey("2026-12-20"), "2026-W51");
+  assert.equal(isoWeekKey("2027-01-01"), "2026-W53");
+  const w = parseTargetInput({ name: "W", periodType: "weekly", period: "2026-W51", targetAmount: 100 });
+  assert.equal(w.startDate, "2026-12-14");
+  assert.equal(parseTargetInput({ name: "W", periodType: "weekly", startDate: "2026-12-14", endDate: "2026-12-20", targetAmount: 1 }).endDate, "2026-12-20");
+  throws400(() => parseTargetInput({ name: "W", periodType: "weekly", startDate: "2026-12-15", endDate: "2026-12-21", targetAmount: 1 }), /Monday to Sunday/);
+  throws400(() => parseTargetInput({ name: "W", periodType: "weekly", startDate: "2026-12-14", endDate: "2026-12-27", targetAmount: 1 }), /Monday to Sunday/);
+});
+
+test("U21 period keys and labels", () => {
+  assert.equal(fyQuarterKey("2026-04-01"), "2026-Q1");
+  assert.equal(fyQuarterKey("2026-12-15"), "2026-Q3");
+  assert.equal(fyQuarterKey("2027-02-10"), "2026-Q4");
+  assert.equal(periodKeyOf("weekly", "2026-12-14"), "2026-W51");
+  assert.equal(periodKeyOf("quarterly", "2027-01-01"), "2026-Q4");
+  assert.equal(periodKeyOf("custom", "2027-01-01"), null);
+  assert.equal(periodLabelOf("weekly", "2026-12-14", "2026-12-20"), "14–20 Dec 2026");
+  assert.equal(periodLabelOf("weekly", "2026-12-28", "2027-01-03"), "28 Dec 2026 – 3 Jan 2027");
+  assert.equal(periodLabelOf("monthly", "2026-12-01", "2026-12-31"), "Dec 2026");
+  assert.equal(periodLabelOf("quarterly", "2026-10-01", "2026-12-31"), "Q3 FY 2026-27 (Oct–Dec 2026)");
+  assert.equal(periodLabelOf("quarterly", "2027-01-01", "2027-03-31"), "Q4 FY 2026-27 (Jan–Mar 2027)");
+  assert.equal(periodLabelOf("yearly", "2026-01-01", "2026-12-31"), "2026");
+  assert.equal(periodLabelOf("custom", "2026-12-01", "2027-01-15"), "1 Dec 2026 – 15 Jan 2027");
 });

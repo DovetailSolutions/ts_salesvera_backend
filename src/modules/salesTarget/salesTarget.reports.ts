@@ -3,11 +3,10 @@ import { QueryTypes } from "sequelize";
 import { sequelize } from "../../config/dbConnection";
 import { userHasPermission } from "../../config/checkPermission";
 import { ServiceError } from "../shared/serviceError";
-import { getDirectCreator } from "../shared/userHierarchy";
 import { orderValueSql } from "../shared/saleOrderValue";
-import { daysInclusive, istToday } from "./salesTarget.rules";
+import { daysInclusive, istToday, periodLabelOf } from "./salesTarget.rules";
 import {
-  Caller, ELIGIBLE_ORDER_SQL, ListFilters, SALES_DEFINITION, TargetRow, companyOf, findTargets, fullName, isEmployee, isManager,
+  Caller, CLOSED_DAY_SQL, DEDUCTED_ORDER_SQL, ELIGIBLE_ORDER_SQL, ListFilters, ORDER_DAY_SQL, SALES_DEFINITION, TargetRow, companyOf, findTargets, fullName, isEmployee, isManager,
   parseFilters, serialize, targetOwnerSource,
 } from "./salesTarget.service";
 
@@ -55,7 +54,8 @@ const windowOf = (query: any) => {
   let to = f.to;
   const p = String(query?.period ?? "").toUpperCase();
   let derivedType = "monthly";
-  if (/^\d{4}-Q[1-4]$/.test(p)) derivedType = "quarterly";
+  if (/^\d{4}-W\d{1,2}$/.test(p)) derivedType = "weekly";
+  else if (/^(FY)?\d{4}-Q[1-4]$/.test(p)) derivedType = "quarterly";
   else if (/^\d{4}$/.test(p)) derivedType = "yearly";
   if (!from || !to) {
     from = from ?? `${today.slice(0, 7)}-01`;
@@ -72,7 +72,11 @@ const windowOf = (query: any) => {
     const pk = m === 1 ? `${y - 1}-12` : `${y}-${String(m - 1).padStart(2, "0")}`;
     prevFrom = `${pk}-01`;
     prevTo = monthEnd(pk);
-  } else if (/^\d{4}-Q[1-4]$/.test(p)) {
+  } else if (/^\d{4}-W\d{1,2}$/.test(p)) {
+    // The week before (Monday to Sunday).
+    prevTo = shiftDay(from, -1);
+    prevFrom = shiftDay(from, -7);
+  } else if (/^(FY)?\d{4}-Q[1-4]$/.test(p)) {
     // The quarter before: the day before this quarter starts ends it; it starts two months earlier.
     prevTo = shiftDay(from, -1);
     const [y, m] = prevTo.slice(0, 7).split("-").map(Number);
@@ -84,7 +88,7 @@ const windowOf = (query: any) => {
     prevTo = shiftDay(from, -1);
     prevFrom = shiftDay(prevTo, -(days - 1));
   }
-  return { f: { ...f, from, to, periodType, assignmentType: "employee" as const }, from, to, periodType, prevFrom, prevTo, today };
+  return { f: { ...f, from, to, periodType, assignmentType: "employee" as const }, from, to, periodType, prevFrom, prevTo, today, label: periodLabelOf(periodType, from, to) };
 };
 
 const sumRows = (rows: Row[]) => {
@@ -124,26 +128,38 @@ const sumRows = (rows: Row[]) => {
   };
 };
 
-/** Qualifying orders credited to a set of targets, deduped per order (for charts / top orders). */
+/**
+ * Order events of a set of targets inside a window, deduped per order (charts,
+ * top orders, activity, export): credited orders by order date (+amount), and
+ * late cancellations taken off a target by cancellation date (−amount,
+ * deducted: true).
+ */
 const creditedOrders = async (targets: TargetRow[], from: string, to: string, limit?: number) => {
   const replacements: Record<string, any> = { wFrom: from, wTo: to };
   const source = await targetOwnerSource(targets, replacements);
   if (!source) return [];
+  const cols = `q."id", q."quotationNumber", q."customerName", q."userId", ${orderValueSql("q")}::float AS "value", u."firstName", u."lastName", u."email"`;
   const rows: any[] = await sequelize.query(
-    `SELECT DISTINCT ON (q."id") q."id", q."quotationNumber", q."customerName", q."userId",
-            (q."createdAt" AT TIME ZONE 'Asia/Kolkata')::date AS "orderDate", ${orderValueSql("q")}::float AS "amount",
-            u."firstName", u."lastName", u."email"
-       FROM ${source}
-       JOIN "quotations" q ON ${ELIGIBLE_ORDER_SQL}
-       JOIN "users" u ON u."id" = q."userId"
-      WHERE (q."createdAt" AT TIME ZONE 'Asia/Kolkata')::date BETWEEN :wFrom AND :wTo
-      ORDER BY q."id"`,
+    `SELECT * FROM (
+       SELECT DISTINCT ON (q."id") ${cols}, ${ORDER_DAY_SQL} AS "eventDate", 1 AS "sign"
+         FROM ${source} JOIN "quotations" q ON ${ELIGIBLE_ORDER_SQL} JOIN "users" u ON u."id" = q."userId"
+        WHERE ${ORDER_DAY_SQL} BETWEEN :wFrom AND :wTo
+        ORDER BY q."id"
+     ) c
+     UNION ALL
+     SELECT * FROM (
+       SELECT DISTINCT ON (q."id") ${cols}, ${CLOSED_DAY_SQL} AS "eventDate", -1 AS "sign"
+         FROM ${source} JOIN "quotations" q ON ${DEDUCTED_ORDER_SQL} JOIN "users" u ON u."id" = q."userId"
+        WHERE ${CLOSED_DAY_SQL} BETWEEN :wFrom AND :wTo
+        ORDER BY q."id"
+     ) d`,
     { replacements, type: QueryTypes.SELECT }
   );
   const list = rows.map((r) => ({
     id: Number(r.id), number: r.quotationNumber, customerName: r.customerName,
-    orderDate: r.orderDate instanceof Date ? r.orderDate.toISOString().slice(0, 10) : String(r.orderDate).slice(0, 10),
-    amount: round2(Number(r.amount) || 0), owner: { id: Number(r.userId), name: fullName(r) },
+    orderDate: r.eventDate instanceof Date ? r.eventDate.toISOString().slice(0, 10) : String(r.eventDate).slice(0, 10),
+    amount: round2((Number(r.value) || 0) * Number(r.sign)), deducted: Number(r.sign) < 0,
+    owner: { id: Number(r.userId), name: fullName(r) },
   }));
   list.sort((a, b) => b.amount - a.amount || b.id - a.id);
   return limit ? list.slice(0, limit) : list;
@@ -181,6 +197,20 @@ const leaderboardOf = (rows: Row[]) =>
 /** Groups employee targets under each person's manager (or "Reporting to admin"). */
 const teamsOf = async (rows: Row[], teamTargets: Row[]) => {
   const groups = new Map<string, { managerId: number | null; name: string; rows: Row[] }>();
+  // Who created (reports to) each employee, in one query for the whole board
+  // instead of two lookups per employee.
+  const empIds = Array.from(new Set(rows.filter((r) => r.employee?.id && r.employee?.role !== "manager").map((r) => Number(r.employee!.id))));
+  const creatorOf = new Map<number, any>();
+  if (empIds.length) {
+    const found: any[] = await sequelize.query(
+      `SELECT DISTINCT ON (uc."user_id") uc."user_id" AS "userId", c."id", c."role", c."firstName", c."lastName", c."email"
+         FROM "UserCreators" uc JOIN "users" c ON c."id" = uc."created_by_user_id"
+        WHERE uc."user_id" IN (:ids)
+        ORDER BY uc."user_id", uc."createdAt"`,
+      { replacements: { ids: empIds }, type: QueryTypes.SELECT }
+    );
+    found.forEach((c) => creatorOf.set(Number(c.userId), c));
+  }
   for (const r of rows) {
     const empId = r.employee?.id;
     if (!empId) continue;
@@ -190,10 +220,9 @@ const teamsOf = async (rows: Row[], teamTargets: Row[]) => {
     if (r.employee?.role === "manager") {
       key = `m${empId}`; managerId = empId; name = `${r.employee.name}'s team`;
     } else {
-      const c = await getDirectCreator(empId);
+      const c = creatorOf.get(Number(empId));
       if (c?.role === "manager") {
-        const [m]: any[] = await sequelize.query(`SELECT "firstName", "lastName", "email" FROM "users" WHERE "id" = :id`, { replacements: { id: c.id }, type: QueryTypes.SELECT });
-        key = `m${c.id}`; managerId = c.id; name = `${fullName(m)}'s team`;
+        key = `m${c.id}`; managerId = Number(c.id); name = `${fullName(c)}'s team`;
       }
     }
     const g = groups.get(key) ?? { managerId, name, rows: [] };
@@ -220,26 +249,27 @@ const teamsOf = async (rows: Row[], teamTargets: Row[]) => {
 const recentActivity = async (caller: Caller, targetIds: number[], orders: any[]) => {
   const items: { at: string; kind: string; text: string; amount?: number }[] = [];
   if (targetIds.length) {
-    const hist: any[] = await sequelize.query(
+    const [hist, ach]: [any[], any[]] = await Promise.all([sequelize.query(
       `SELECT h."action", h."changedAt", t."name", u."firstName", u."lastName", u."email"
          FROM "sales_target_history" h JOIN "sales_targets" t ON t."id" = h."targetId"
          LEFT JOIN "users" u ON u."id" = h."changedBy"
         WHERE h."targetId" IN (:ids) ORDER BY h."changedAt" DESC LIMIT 10`,
       { replacements: { ids: targetIds }, type: QueryTypes.SELECT }
-    );
-    const verb: Record<string, string> = { CREATED: "set", UPDATED: "updated", PERIOD_CHANGED: "changed the period of", REASSIGNED: "reassigned", CANCELLED: "cancelled" };
-    hist.forEach((h) => items.push({ at: new Date(h.changedAt).toISOString(), kind: "target", text: `${fullName(h)} ${verb[h.action] ?? "changed"} the target "${h.name}"` }));
-    const ach: any[] = await sequelize.query(
+    ), sequelize.query(
       `SELECT DISTINCT ON (n."targetId") n."sentAt", t."name", u."firstName", u."lastName", u."email"
          FROM "sales_target_notifications" n JOIN "sales_targets" t ON t."id" = n."targetId"
          JOIN "users" u ON u."id" = COALESCE(t."employeeId", t."teamManagerId")
         WHERE n."targetId" IN (:ids) AND n."kind" = 'achieved' ORDER BY n."targetId", n."sentAt" DESC`,
       { replacements: { ids: targetIds }, type: QueryTypes.SELECT }
-    );
+    )]) as any;
+    const verb: Record<string, string> = { CREATED: "set", UPDATED: "updated", PERIOD_CHANGED: "changed the period of", REASSIGNED: "reassigned", CANCELLED: "cancelled" };
+    hist.forEach((h) => items.push({ at: new Date(h.changedAt).toISOString(), kind: "target", text: `${fullName(h)} ${verb[h.action] ?? "changed"} the target "${h.name}"` }));
     ach.forEach((a) => items.push({ at: new Date(a.sentAt).toISOString(), kind: "achieved", text: `${fullName(a)} achieved "${a.name}"` }));
   }
   orders.slice().sort((a, b) => (b.orderDate > a.orderDate ? 1 : -1)).slice(0, 10)
-    .forEach((o) => items.push({ at: `${o.orderDate}T12:00:00.000Z`, kind: "order", text: `${o.owner.name} closed ${o.number || "an order"} for ${o.customerName || "a customer"}`, amount: o.amount }));
+    .forEach((o) => items.push(o.deducted
+      ? { at: `${o.orderDate}T12:00:00.000Z`, kind: "cancellation", text: `${o.owner.name}'s ${o.number || "order"} was cancelled after its period ended — taken off the current target`, amount: o.amount }
+      : { at: `${o.orderDate}T12:00:00.000Z`, kind: "order", text: `${o.owner.name} closed ${o.number || "an order"} for ${o.customerName || "a customer"}`, amount: o.amount }));
   void caller;
   return items.sort((a, b) => (b.at > a.at ? 1 : -1)).slice(0, 10);
 };
@@ -258,8 +288,10 @@ export const getDashboard = async (caller: Caller, query: any) => {
   const prevTotals = sumRows(prev);
 
   // Sales per bucket + prorated target per bucket, and the cumulative attainment line (this window vs previous).
-  const orders = await creditedOrders(rowsRaw, w.from, w.to);
-  const prevOrders = await creditedOrders(prevRaw, w.prevFrom, w.prevTo);
+  const [orders, prevOrders] = await Promise.all([
+    creditedOrders(rowsRaw, w.from, w.to),
+    creditedOrders(prevRaw, w.prevFrom, w.prevTo),
+  ]);
   const buckets = new Map<string, { sales: number; orders: number; target: number }>();
   for (let d = w.from; d <= w.to; d = shiftDay(d, 1)) {
     const k = bucketOf(d, group);
@@ -271,7 +303,7 @@ export const getDashboard = async (caller: Caller, query: any) => {
   }
   orders.forEach((o) => {
     const b = buckets.get(bucketOf(o.orderDate, group));
-    if (b) { b.sales += o.amount; b.orders += 1; }
+    if (b) { b.sales += o.amount; b.orders += o.deducted ? -1 : 1; }
   });
   const series = Array.from(buckets, ([bucket, v]) => ({ bucket, sales: round2(v.sales), orders: v.orders, target: round2(v.target) }));
   const peak = series.reduce((m, s) => Math.max(m, s.sales), 0);
@@ -289,9 +321,12 @@ export const getDashboard = async (caller: Caller, query: any) => {
   const todayIndex = w.today < w.from ? -1 : w.today > w.to ? cur.length - 1 : daysInclusive(w.from, w.today) - 1;
   const attainment = cur.map((v, i) => ({ day: i + 1, date: shiftDay(w.from, i), current: i <= todayIndex ? v : null, previous: prv[i] ?? null }));
 
-  const teams = isEmployee(caller) ? [] : await teamsOf(rows, teamRows);
+  const [teams, activity] = await Promise.all([
+    isEmployee(caller) ? Promise.resolve([]) : teamsOf(rows, teamRows),
+    recentActivity(caller, rowsRaw.map((t) => t.id).concat(teamRaw.map((t) => t.id)), orders),
+  ]);
   return {
-    window: { from: w.from, to: w.to, periodType: w.periodType, group, previous: { from: w.prevFrom, to: w.prevTo }, today: w.today, daysLeft: w.today > w.to ? 0 : w.today < w.from ? daysInclusive(w.from, w.to) : daysInclusive(w.today, w.to) },
+    window: { from: w.from, to: w.to, label: w.label, periodType: w.periodType, group, previous: { from: w.prevFrom, to: w.prevTo }, today: w.today, daysLeft: w.today > w.to ? 0 : w.today < w.from ? daysInclusive(w.from, w.to) : daysInclusive(w.today, w.to) },
     totals: { ...totals, employees: new Set(rows.map((r) => r.employee?.id)).size },
     gauge: {
       percent: totals.achievementPercent ?? totals.orderPercent ?? 0,
@@ -307,8 +342,8 @@ export const getDashboard = async (caller: Caller, query: any) => {
     series,
     seriesPeak: round2(peak),
     attainment,
-    topOrders: orders.slice(0, 10),
-    recentActivity: await recentActivity(caller, rowsRaw.map((t) => t.id).concat(teamRaw.map((t) => t.id)), orders),
+    topOrders: orders.filter((o) => !o.deducted).slice(0, 10),
+    recentActivity: activity,
     definition: SALES_DEFINITION,
   };
 };
@@ -385,6 +420,7 @@ export const exportTargets = async (caller: Caller, query: any) => {
   ws.columns = [
     { header: "Target", key: "name", width: 28 }, { header: "Assigned to", key: "assignee", width: 26 }, { header: "Type", key: "assignmentType", width: 10 },
     { header: "Employee ID", key: "code", width: 12 }, { header: "Department", key: "department", width: 16 }, { header: "Period", key: "periodType", width: 10 },
+    { header: "Period Label", key: "periodLabel", width: 26 },
     { header: "Start", key: "startDate", width: 12 }, { header: "End", key: "endDate", width: 12 },
     { header: "Target Amount", key: "targetAmount", width: 15 }, { header: "Achieved Amount", key: "achievedAmount", width: 16 }, { header: "Remaining Amount", key: "remainingAmount", width: 17 },
     { header: "Achievement %", key: "amountPercent", width: 14 }, { header: "Target Orders", key: "targetOrderCount", width: 13 }, { header: "Completed Orders", key: "achievedOrders", width: 16 },
@@ -399,10 +435,10 @@ export const exportTargets = async (caller: Caller, query: any) => {
   ws.getRow(1).font = { bold: true };
   const os = wb.addWorksheet("Contributions");
   os.columns = [
-    { header: "Order", key: "number", width: 16 }, { header: "Order Date", key: "orderDate", width: 12 }, { header: "Customer", key: "customerName", width: 28 },
-    { header: "Credited To", key: "owner", width: 24 }, { header: "Amount (excl. GST)", key: "amount", width: 18 },
+    { header: "Order", key: "number", width: 16 }, { header: "Date", key: "orderDate", width: 12 }, { header: "Customer", key: "customerName", width: 28 },
+    { header: "Credited To", key: "owner", width: 24 }, { header: "Amount (excl. GST)", key: "amount", width: 18 }, { header: "Event", key: "event", width: 40 },
   ];
-  orders.forEach((o) => os.addRow({ ...o, owner: o.owner.name }));
+  orders.forEach((o) => os.addRow({ ...o, owner: o.owner.name, event: o.deducted ? "Cancelled after its period ended (taken off)" : "Order created" }));
   os.getColumn("amount").numFmt = "#,##0.00";
   os.getRow(1).font = { bold: true };
   [def, os].forEach((s) => (s.getRow(1).font = { bold: true }));
