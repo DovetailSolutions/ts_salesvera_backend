@@ -248,7 +248,7 @@ curl "$BASE/api/sales-targets?period=2026-12&status=at_risk,overdue&page=1&limit
 | `search` | target name, employee name, email or employee ID |
 | `page`, `limit` | paging (limit ≤ 200, default 20) |
 
-Response: `{ "items": [Target…], "pagination": {…}, "definition": "…" }`.
+Response: `{ "items": [Target…], "pagination": { "page": 1, "limit": 20, "total": 154, "totalPages": 8, "hasPrev": false, "hasNext": true }, "definition": "…" }`. Newest period first. For infinite scroll, load `page + 1` while `hasNext` is true. A page past the end returns `items: []`.
 
 ---
 
@@ -289,6 +289,18 @@ The totals add up **employee targets of one period type** (a month → monthly t
 ```
 
 ---
+
+### Leaderboard, one page at a time
+
+The dashboard response still has the full `leaderboard`. For a long list, page it from the server instead (same filters as `/dashboard`):
+
+```bash
+curl "$BASE/api/sales-targets/leaderboard?period=2026-12&page=1&limit=10&search=neha" -H "Authorization: Bearer $TOKEN"
+# → { "items": [ { "rank", "targetId", "employee", "ordersClosed", "revenue", "targetAmount", "targetOrderCount", "progressPercent", "status", "statusLabel" } ],
+#     "pagination": { "page", "limit", "total", "totalPages", "hasPrev", "hasNext" }, "totalPeople": 12 }
+```
+
+Ranks are worked out over everyone before the search and the page, so a searched person keeps their real rank. `limit` ≤ 100, default 10. `totalPeople` is the count before the search.
 
 ## 9. Team performance (manager): filters and export
 

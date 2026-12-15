@@ -55,6 +55,7 @@ Same paths on `/api` (mobile) and `/admin` (web). Responses use `{ success, code
 | Method & path | Permission | Notes |
 |---|---|---|
 | `GET /sales-targets/access` | — | `{ enabled, scope, canCreate, canUpdate, canExport, statuses, definition }` |
+| `GET /sales-targets/leaderboard` | view | dashboard filters + `search`, `page`, `limit` (≤ 100, default 10): one page of the ranked leaderboard (ranks over everyone), `pagination`, `totalPeople` |
 | `GET /sales-targets/options/filters` | view | admin / manager: `{ periodTypes, periods (this/last week, month, quarter; this year, with labels), branches, teams }`; employee 403 |
 | `GET /sales-targets/mine` | view | **Employee "My Sales Target"**: `current`, `currentTargets`, `upcoming`, `history`, `performance.series` (`?group=day\|week\|month`), `recentOrders` |
 | `GET /sales-targets` | view | `?period=2026-W51\|2026-12\|2026-Q3\|2026` (quarters: financial year), `from`, `to`, `periodType`, `status` (comma list), `employeeId`, `teamId`, `managerId`, `departmentId`, `branchId`, `assignmentType`, `search`, `includeCancelled`, `page`, `limit` |

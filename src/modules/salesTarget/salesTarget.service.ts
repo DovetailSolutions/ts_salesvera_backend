@@ -458,9 +458,8 @@ export const parseFilters = (q: any): ListFilters => {
   };
 };
 
-/** All targets the caller may see that match the filters (before status filtering / paging). */
-export const findTargets = async (caller: Caller, f: ListFilters): Promise<TargetRow[]> => {
-  const replacements: Record<string, any> = {};
+/** WHERE clause (aliases t, au) for the targets the caller may see that match the filters. */
+const targetWhere = async (caller: Caller, f: ListFilters, replacements: Record<string, any>): Promise<string> => {
   const clauses = [await scopeClause(caller, replacements)];
   if (!f.includeCancelled) clauses.push(`t."status" = 'active'`);
   if (f.from) { clauses.push(`t."endDate" >= :from`); replacements.from = f.from; }
@@ -481,27 +480,48 @@ export const findTargets = async (caller: Caller, f: ListFilters): Promise<Targe
     clauses.push(`(t."name" ILIKE :like OR au."firstName" ILIKE :like OR au."lastName" ILIKE :like OR au."email" ILIKE :like OR au."employeeCode" ILIKE :like)`);
     replacements.like = `%${f.search.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
   }
-  const rows: any[] = await sequelize.query(
-    `${SELECT_T}
-       JOIN "users" au ON au."id" = COALESCE(t."employeeId", t."teamManagerId")
-      WHERE ${clauses.join(" AND ")}
-      ORDER BY t."startDate" DESC, t."id" DESC
-      LIMIT 5000`,
-    { replacements, type: QueryTypes.SELECT }
-  );
+  return clauses.join(" AND ");
+};
+
+const TARGET_FROM = `JOIN "users" au ON au."id" = COALESCE(t."employeeId", t."teamManagerId")`;
+const TARGET_ORDER = `ORDER BY t."startDate" DESC, t."id" DESC`;
+
+/** All targets the caller may see that match the filters (before status filtering / paging). */
+export const findTargets = async (caller: Caller, f: ListFilters): Promise<TargetRow[]> => {
+  const replacements: Record<string, any> = {};
+  const where = await targetWhere(caller, f, replacements);
+  const rows: any[] = await sequelize.query(`${SELECT_T} ${TARGET_FROM} WHERE ${where} ${TARGET_ORDER} LIMIT 5000`, {
+    replacements, type: QueryTypes.SELECT,
+  });
   return rows.map(normalizeRow);
 };
 
+const pageInfo = (page: number, limit: number, total: number) => {
+  const totalPages = Math.ceil(total / limit);
+  return { page, limit, total, totalPages, hasPrev: page > 1, hasNext: page < totalPages };
+};
+
+/**
+ * One page of targets. Without a status filter the database counts the rows
+ * and returns only the page, so achievement is worked out for those targets
+ * alone. A status (achieved, at risk…) depends on achievement, so with a
+ * status filter every matching target is worked out first, then paged.
+ */
 export const listTargets = async (caller: Caller, query: any) => {
   const f = parseFilters(query);
-  const rows = await serialize(await findTargets(caller, f));
-  const filtered = f.progressStatus ? rows.filter((r) => f.progressStatus!.includes(r.progressStatus)) : rows;
-  const start = (f.page - 1) * f.limit;
-  return {
-    items: filtered.slice(start, start + f.limit),
-    pagination: { page: f.page, limit: f.limit, total: filtered.length, totalPages: Math.ceil(filtered.length / f.limit) },
-    definition: SALES_DEFINITION,
-  };
+  if (f.progressStatus) {
+    const rows = (await serialize(await findTargets(caller, f))).filter((r) => f.progressStatus!.includes(r.progressStatus));
+    const start = (f.page - 1) * f.limit;
+    return { items: rows.slice(start, start + f.limit), pagination: pageInfo(f.page, f.limit, rows.length), definition: SALES_DEFINITION };
+  }
+  const replacements: Record<string, any> = { limit: f.limit, offset: (f.page - 1) * f.limit };
+  const where = await targetWhere(caller, f, replacements);
+  const [rows, count]: [any[], any[]] = await Promise.all([
+    sequelize.query(`${SELECT_T} ${TARGET_FROM} WHERE ${where} ${TARGET_ORDER} LIMIT :limit OFFSET :offset`, { replacements, type: QueryTypes.SELECT }),
+    sequelize.query(`SELECT COUNT(*)::int AS "total" FROM "sales_targets" t ${TARGET_FROM} WHERE ${where}`, { replacements, type: QueryTypes.SELECT }),
+  ]);
+  const total = Number(count[0]?.total || 0);
+  return { items: await serialize(rows.map(normalizeRow)), pagination: pageInfo(f.page, f.limit, total), definition: SALES_DEFINITION };
 };
 
 /** One target the caller may see (404 otherwise — never reveals other companies' ids). */

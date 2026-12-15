@@ -15,6 +15,7 @@ import { recalculateTarget, initSalesTargets } from "./salesTarget.ledger";
 //   GET    /sales-targets/options/assignees   employees and teams I can assign to
 //   GET    /sales-targets/mine                my own target(s), performance, history
 //   GET    /sales-targets/dashboard           ?period|from&to, periodType, departmentId, branchId, managerId, employeeId, group
+//   GET    /sales-targets/leaderboard         same filters + search, page, limit (ranked over everyone, then paged)
 //   GET    /sales-targets/team                ?managerId (admin) — a manager's team performance
 //   GET    /sales-targets/reports             ?type=employee|team|monthly|quarterly|yearly|contribution|achieved|at_risk|missed|company
 //   GET    /sales-targets/export              Excel (list filters)
@@ -80,6 +81,7 @@ router.get("/sales-targets/options/assignees", ...gate("create"), handle(async (
 router.get("/sales-targets/options/filters", ...gate("view"), handle(async (req, res) => send(res, 200, "Filter options", await Service.getFilterOptions(callerOf(req)))));
 router.get("/sales-targets/mine", ...gate("view"), handle(async (req, res) => send(res, 200, "My sales targets", await Service.getMine(callerOf(req), req.query))));
 router.get("/sales-targets/dashboard", ...gate("view"), handle(async (req, res) => send(res, 200, "Sales target dashboard", await Reports.getDashboard(callerOf(req), req.query))));
+router.get("/sales-targets/leaderboard", ...gate("view"), handle(async (req, res) => send(res, 200, "Leaderboard", await Reports.getLeaderboard(callerOf(req), req.query))));
 router.get("/sales-targets/team", ...gate("view"), handle(async (req, res) => send(res, 200, "Team performance", await Reports.getTeamPerformance(callerOf(req), req.query))));
 router.get("/sales-targets/reports", ...gate("view"), handle(async (req, res) => send(res, 200, "Sales target report", await Reports.getReport(callerOf(req), req.query))));
 router.get("/sales-targets/export", ...gate("export"), handle(async (req, res) => {

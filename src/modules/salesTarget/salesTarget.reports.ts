@@ -348,6 +348,31 @@ export const getDashboard = async (caller: Caller, query: any) => {
   };
 };
 
+/**
+ * GET /sales-targets/leaderboard — one page of the dashboard's leaderboard.
+ * Same filters as /dashboard. Ranks are worked out over everyone first, so a
+ * search keeps each person's real rank. ?search (name, employee ID, email),
+ * ?page, ?limit (≤ 100, default 10).
+ */
+export const getLeaderboard = async (caller: Caller, query: any) => {
+  // Rank everyone first: the search must not narrow the targets being ranked.
+  const { search: _search, ...rest } = query ?? {};
+  const w = windowOf(rest);
+  const page = Math.max(1, Math.floor(Number(query?.page)) || 1);
+  const limit = Math.min(100, Math.max(1, Math.floor(Number(query?.limit)) || 10));
+  const search = String(query?.search ?? "").trim().toLowerCase().slice(0, 100);
+  const all = leaderboardOf(await serialize(await findTargets(caller, w.f), w.today));
+  const rows = search
+    ? all.filter((r: any) => [r.employee?.name, r.employee?.employeeCode, r.employee?.email].some((v) => String(v ?? "").toLowerCase().includes(search)))
+    : all;
+  const totalPages = Math.ceil(rows.length / limit);
+  return {
+    items: rows.slice((page - 1) * limit, page * limit),
+    pagination: { page, limit, total: rows.length, totalPages, hasPrev: page > 1, hasNext: page < totalPages },
+    totalPeople: all.length,
+  };
+};
+
 /** GET /sales-targets/team — one manager's team (manager: their own; admin: ?managerId=). */
 export const getTeamPerformance = async (caller: Caller, query: any) => {
   if (isEmployee(caller)) throw new ServiceError("Team performance is for admins and managers", 403);
