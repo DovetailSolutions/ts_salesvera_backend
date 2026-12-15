@@ -24,6 +24,12 @@ jobs:
             cd /var/www/ts_salesvera_backend # Your Server 1 app path
             git pull origin main || { echo "Git pull failed"; exit 1; }
             npm install || { echo "Build failed"; exit 1; }
-            npm run build 
-            pm2 reload salesvera || { echo "PM2 reload failed"; exit 1; } 
+            # Stop here if the build fails: never reload pm2 onto the old dist/ (that
+            # is how a deploy could show "success" while the server kept old code).
+            NODE_OPTIONS=--max-old-space-size=1536 npm run build || { echo "Build failed"; exit 1; }
+            test -f dist/server.js || { echo "Build produced no dist/server.js"; exit 1; }
+            # New tables / columns before the new code starts (tracked in schema_migrations; safe to re-run).
+            npm run db:migrate || { echo "Migrations failed"; exit 1; }
+            pm2 reload salesvera || { echo "PM2 reload failed"; exit 1; }
+            echo "Deployed $(git log --oneline -1)"
       
