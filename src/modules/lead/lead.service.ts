@@ -11,6 +11,7 @@ import { NotificationType } from "../../app/model/Notification";
 import { generateQuotationNumber } from "../../app/controller/admin";
 import { isLeadsEnabled, leadsEnabledOrFalse } from "./lead.access";
 import { userHasPermission } from "../../config/checkPermission";
+import { orderValueSql } from "../shared/saleOrderValue";
 import { Lead, LeadHistory, LeadProduct, LeadStatus, OPEN_STATUSES, MANUAL_STATUSES, LeadEvent } from "./lead.models";
 import {
   ListFilters, ProductLine, SOURCE_LABELS, STATUS_LABELS,
@@ -363,11 +364,7 @@ const LIST_SELECT = `
   ${orderValueSql("q")} AS "orderValue",
   (SELECT COUNT(*) FROM "lead_products" lp WHERE lp."leadId" = l."id")::int AS "productCount"`;
 
-// Total of a sale order — some rows keep the document one level deeper.
-function orderValueSql(alias: string) {
-  const raw = `COALESCE(${alias}."quotation"->>'totalValue', ${alias}."quotation"->'quotation'->>'totalValue')`;
-  return `(CASE WHEN ${raw} ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (${raw})::numeric ELSE 0 END)`;
-}
+// Total of a sale order: the shared definition (modules/shared/saleOrderValue).
 
 const FROM_JOINS = `
   FROM "leads" l

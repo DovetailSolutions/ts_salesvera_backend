@@ -8,7 +8,8 @@ export enum NotificationType {
   OTHER = "other",
   ANNOUNCEMENT = "announcement",
   SUBSCRIPTION = "subscription",
-  LEAD = "lead" // migration 0064_notification_type_lead
+  LEAD = "lead", // migration 0064_notification_type_lead
+  SALES_TARGET = "sales_target" // migration 0067_notification_type_sales_target
 }
 
 export class Notification extends Model {

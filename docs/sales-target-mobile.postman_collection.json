@@ -1,0 +1,485 @@
+{
+  "info": {
+    "name": "SalesVera – Sales Target (Mobile /api)",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "See docs/sales-target-mobile-api.md. Set baseUrl, email, password, then run Login."
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{token}}",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:4800"
+    },
+    {
+      "key": "email",
+      "value": "employee@salesverademo.com"
+    },
+    {
+      "key": "password",
+      "value": ""
+    },
+    {
+      "key": "token",
+      "value": ""
+    },
+    {
+      "key": "targetId",
+      "value": "94"
+    },
+    {
+      "key": "userId",
+      "value": "5"
+    }
+  ],
+  "item": [
+    {
+      "name": "Login (saves token)",
+      "request": {
+        "auth": {
+          "type": "noauth"
+        },
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/api/login",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "login"
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"email\": \"{{email}}\",\n  \"password\": \"{{password}}\"\n}"
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const d = pm.response.json().data || {};",
+              "pm.collectionVariables.set(\"token\", d.accessToken || d.token);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Employee",
+      "item": [
+        {
+          "name": "Access (show menu?)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/sales-targets/access",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "sales-targets",
+                "access"
+              ]
+            },
+            "description": ""
+          }
+        },
+        {
+          "name": "My Sales Target",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/sales-targets/mine?group=week",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "sales-targets",
+                "mine"
+              ],
+              "query": [
+                {
+                  "key": "group",
+                  "value": "week"
+                }
+              ]
+            },
+            "description": "group = day | week | month"
+          }
+        },
+        {
+          "name": "Target details",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/sales-targets/{{targetId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "sales-targets",
+                "{{targetId}}"
+              ]
+            },
+            "description": ""
+          }
+        },
+        {
+          "name": "Counted orders",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/sales-targets/{{targetId}}/orders?page=1&limit=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "sales-targets",
+                "{{targetId}}",
+                "orders"
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "limit",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": ""
+          }
+        },
+        {
+          "name": "History",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/sales-targets/{{targetId}}/history",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "sales-targets",
+                "{{targetId}}",
+                "history"
+              ]
+            },
+            "description": ""
+          }
+        },
+        {
+          "name": "My dashboard",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/sales-targets/dashboard?period=2026-12&group=day",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "sales-targets",
+                "dashboard"
+              ],
+              "query": [
+                {
+                  "key": "period",
+                  "value": "2026-12"
+                },
+                {
+                  "key": "group",
+                  "value": "day"
+                }
+              ]
+            },
+            "description": ""
+          }
+        },
+        {
+          "name": "Notifications",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/notifications?limit=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "notifications"
+              ],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": "type = sales_target"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Manager",
+      "item": [
+        {
+          "name": "Team dashboard",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/sales-targets/dashboard?period=2026-12&group=day",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "sales-targets",
+                "dashboard"
+              ],
+              "query": [
+                {
+                  "key": "period",
+                  "value": "2026-12"
+                },
+                {
+                  "key": "group",
+                  "value": "day"
+                }
+              ]
+            },
+            "description": ""
+          }
+        },
+        {
+          "name": "Team performance",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/sales-targets/team?period=2026-12",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "sales-targets",
+                "team"
+              ],
+              "query": [
+                {
+                  "key": "period",
+                  "value": "2026-12"
+                }
+              ]
+            },
+            "description": ""
+          }
+        },
+        {
+          "name": "Target list",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/sales-targets?period=2026-12&status=&search=&page=1&limit=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "sales-targets"
+              ],
+              "query": [
+                {
+                  "key": "period",
+                  "value": "2026-12"
+                },
+                {
+                  "key": "status",
+                  "value": ""
+                },
+                {
+                  "key": "search",
+                  "value": ""
+                },
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "limit",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": ""
+          }
+        },
+        {
+          "name": "Employee targets",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/sales-targets/employees/{{userId}}?group=month",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "sales-targets",
+                "employees",
+                "{{userId}}"
+              ],
+              "query": [
+                {
+                  "key": "group",
+                  "value": "month"
+                }
+              ]
+            },
+            "description": ""
+          }
+        },
+        {
+          "name": "Assignee options (needs create)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/sales-targets/options/assignees",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "sales-targets",
+                "options",
+                "assignees"
+              ]
+            },
+            "description": ""
+          }
+        },
+        {
+          "name": "Create target (needs create)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/sales-targets",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "sales-targets"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"December sales target\",\n  \"periodType\": \"monthly\",\n  \"period\": \"2026-12\",\n  \"targetAmount\": 75000,\n  \"targetOrderCount\": 3,\n  \"assignmentType\": \"employee\",\n  \"employeeIds\": [\n    5\n  ],\n  \"description\": \"optional\"\n}"
+            },
+            "description": ""
+          }
+        },
+        {
+          "name": "Edit target (needs update)",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/sales-targets/{{targetId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "sales-targets",
+                "{{targetId}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"targetAmount\": 90000\n}"
+            },
+            "description": ""
+          }
+        },
+        {
+          "name": "Cancel target (needs update)",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/sales-targets/{{targetId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "sales-targets",
+                "{{targetId}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"status\": \"cancelled\"\n}"
+            },
+            "description": ""
+          }
+        }
+      ]
+    }
+  ]
+}

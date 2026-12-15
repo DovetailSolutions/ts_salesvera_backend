@@ -67,6 +67,7 @@ import salesReportRoutes from "./modules/salesReport/salesReport.routes";
 import mySalesRoutes from "./modules/mySales/mySales.routes";
 import taskDashboardRoutes from "./modules/taskDashboard/taskDashboard.routes";
 import leadRoutes from "./modules/lead/lead.routes";
+import salesTargetRoutes from "./modules/salesTarget/salesTarget.routes";
 import swaggerUi from "swagger-ui-express";
 import { initChatSocket } from "./Notigication/chat";
 import { initTaskSocket } from "./Notigication/task";
@@ -188,6 +189,8 @@ app.use("/api", taskDashboardRoutes);
 // Leads (Basic CRM) — same routes for the web (/admin) and the mobile app (/api).
 app.use("/admin", leadRoutes);
 app.use("/api", leadRoutes);
+app.use("/admin", salesTargetRoutes);
+app.use("/api", salesTargetRoutes);
 app.use("/api", contactPublicRoutes);
 app.use("/admin", contactAdminRoutes);
 // setupTrackingRoutes and accessExtensionRoutes are mounted BEFORE
