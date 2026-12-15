@@ -9,7 +9,7 @@ import { ServiceError } from "../shared/serviceError";
 // rest of SalesVera. A period is inclusive of both its start and end day.
 // ============================================================
 
-export const PERIOD_TYPES = ["monthly", "quarterly", "yearly", "custom"] as const;
+export const PERIOD_TYPES = ["weekly", "monthly", "quarterly", "yearly", "custom"] as const;
 export type PeriodType = (typeof PERIOD_TYPES)[number];
 export type TargetType = "amount" | "orders" | "both";
 export type AssignmentType = "employee" | "team";
@@ -70,14 +70,109 @@ export const daysInclusive = (a: string, b: string) => Math.round((toUtc(b) - to
 const lastDayOfMonth = (y: number, m: number) => new Date(Date.UTC(y, m, 0)).getUTCDate(); // m: 1-12
 const pad = (n: number) => String(n).padStart(2, "0");
 
+const shift = (day: string, days: number) => new Date(toUtc(day) + days * DAY_MS).toISOString().slice(0, 10);
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** ISO week "2026-W51" → its Monday .. Sunday. */
+export const isoWeekRange = (key: string): { startDate: string; endDate: string } | null => {
+  const m = /^(\d{4})-W(\d{1,2})$/.exec(String(key).trim().toUpperCase());
+  if (!m) return null;
+  const y = Number(m[1]);
+  const w = Number(m[2]);
+  // Week 1 is the week holding 4 January; weeks start on Monday.
+  const jan4 = Date.UTC(y, 0, 4);
+  const jan4Dow = (new Date(jan4).getUTCDay() + 6) % 7; // Monday = 0
+  const week1Monday = jan4 - jan4Dow * DAY_MS;
+  const start = new Date(week1Monday + (w - 1) * 7 * DAY_MS).toISOString().slice(0, 10);
+  if (w < 1 || w > 53 || isoWeekKey(start) !== `${y}-W${pad(w)}`) return null;
+  return { startDate: start, endDate: shift(start, 6) };
+};
+
+/** The ISO week key ("2026-W51") of a day. */
+export const isoWeekKey = (day: string): string => {
+  const d = toUtc(day);
+  const dow = (new Date(d).getUTCDay() + 6) % 7;
+  const thursday = new Date(d + (3 - dow) * DAY_MS); // the week belongs to the year of its Thursday
+  const y = thursday.getUTCFullYear();
+  const week = Math.floor((thursday.getTime() - Date.UTC(y, 0, 1)) / DAY_MS / 7) + 1;
+  return `${y}-W${pad(week)}`;
+};
+
+/**
+ * Financial-year quarter (the year starts in April): "2026-Q1" = Q1 of FY
+ * 2026-27 = Apr–Jun 2026; Q2 Jul–Sep, Q3 Oct–Dec, Q4 Jan–Mar 2027.
+ * "FY2026-Q1" is accepted too.
+ */
+export const fyQuarterRange = (key: string): { startDate: string; endDate: string } | null => {
+  const m = /^(?:FY)?(\d{4})-Q([1-4])$/.exec(String(key).trim().toUpperCase());
+  if (!m) return null;
+  const fy = Number(m[1]);
+  const q = Number(m[2]);
+  const firstMonth = ((q - 1) * 3 + 3) % 12 + 1; // Q1→4, Q2→7, Q3→10, Q4→1
+  const y = q === 4 ? fy + 1 : fy;
+  const lastMonth = firstMonth + 2;
+  return { startDate: `${y}-${pad(firstMonth)}-01`, endDate: `${y}-${pad(lastMonth)}-${pad(lastDayOfMonth(y, lastMonth))}` };
+};
+
+/** The financial-year quarter key ("2026-Q3") a day falls in. */
+export const fyQuarterKey = (day: string): string => {
+  const y = Number(day.slice(0, 4));
+  const m = Number(day.slice(5, 7));
+  const fy = m >= 4 ? y : y - 1;
+  const q = m >= 4 ? Math.floor((m - 4) / 3) + 1 : 4;
+  return `${fy}-Q${q}`;
+};
+
+const dayLabel = (day: string, withYear = true) =>
+  `${Number(day.slice(8, 10))} ${MONTHS[Number(day.slice(5, 7)) - 1]}${withYear ? ` ${day.slice(0, 4)}` : ""}`;
+
+/** Readable period: "14–20 Dec 2026", "Dec 2026", "Q3 FY 2026-27 (Oct–Dec 2026)", "2026", or the date range. */
+export const periodLabelOf = (periodType: string, startDate: string, endDate: string): string => {
+  const sameYear = startDate.slice(0, 4) === endDate.slice(0, 4);
+  const range = `${dayLabel(startDate, !sameYear)} – ${dayLabel(endDate)}`;
+  if (periodType === "weekly") {
+    return startDate.slice(0, 7) === endDate.slice(0, 7)
+      ? `${Number(startDate.slice(8, 10))}–${dayLabel(endDate)}`
+      : range;
+  }
+  if (periodType === "monthly" && startDate.slice(8) === "01" && startDate.slice(0, 7) === endDate.slice(0, 7)) {
+    return `${MONTHS[Number(startDate.slice(5, 7)) - 1]} ${startDate.slice(0, 4)}`;
+  }
+  if (periodType === "quarterly") {
+    const key = fyQuarterKey(startDate);
+    const r = fyQuarterRange(key);
+    if (r && r.startDate === startDate && r.endDate === endDate) {
+      const fy = Number(key.slice(0, 4));
+      return `Q${key.slice(-1)} FY ${fy}-${String(fy + 1).slice(2)} (${MONTHS[Number(startDate.slice(5, 7)) - 1]}–${MONTHS[Number(endDate.slice(5, 7)) - 1]} ${endDate.slice(0, 4)})`;
+    }
+  }
+  if (periodType === "yearly" && startDate.slice(5) === "01-01" && endDate === `${startDate.slice(0, 4)}-12-31`) return startDate.slice(0, 4);
+  return range;
+};
+
+/** The period key of a target's dates ("2026-W51", "2026-12", "2026-Q3", "2026"), or null for custom. */
+export const periodKeyOf = (periodType: string, startDate: string): string | null =>
+  periodType === "weekly" ? isoWeekKey(startDate)
+    : periodType === "monthly" ? startDate.slice(0, 7)
+    : periodType === "quarterly" ? fyQuarterKey(startDate)
+    : periodType === "yearly" ? startDate.slice(0, 4)
+    : null;
+
 /**
  * Calendar range for a period key:
+ *   weekly    "2026-W51" → Monday 2026-12-14 .. Sunday 2026-12-20 (ISO weeks)
  *   monthly   "2026-02"  → 2026-02-01 .. 2026-02-28 (29 in a leap year)
- *   quarterly "2026-Q4"  → 2026-10-01 .. 2026-12-31 (calendar quarters)
+ *   quarterly "2026-Q1"  → 2026-04-01 .. 2026-06-30 (financial year from April;
+ *                          "2026-Q4" = Jan–Mar 2027)
  *   yearly    "2026"     → 2026-01-01 .. 2026-12-31
  */
 export const periodRange = (periodType: PeriodType, key: unknown): { startDate: string; endDate: string } => {
   const k = String(key ?? "").trim().toUpperCase();
+  if (periodType === "weekly") {
+    const r = isoWeekRange(k);
+    if (!r) throw new ServiceError("period must look like 2026-W51 for a weekly target", 400, { field: "period" });
+    return r;
+  }
   if (periodType === "monthly") {
     const m = /^(\d{4})-(\d{2})$/.exec(k);
     const mon = m ? Number(m[2]) : 0;
@@ -86,12 +181,9 @@ export const periodRange = (periodType: PeriodType, key: unknown): { startDate: 
     return { startDate: `${y}-${pad(mon)}-01`, endDate: `${y}-${pad(mon)}-${pad(lastDayOfMonth(y, mon))}` };
   }
   if (periodType === "quarterly") {
-    const m = /^(\d{4})-Q([1-4])$/.exec(k);
-    if (!m) throw new ServiceError("period must look like 2026-Q4 for a quarterly target", 400, { field: "period" });
-    const y = Number(m[1]);
-    const first = (Number(m[2]) - 1) * 3 + 1;
-    const last = first + 2;
-    return { startDate: `${y}-${pad(first)}-01`, endDate: `${y}-${pad(last)}-${pad(lastDayOfMonth(y, last))}` };
+    const r = fyQuarterRange(k);
+    if (!r) throw new ServiceError("period must look like 2026-Q1 for a quarterly target (financial year: Q1 = Apr–Jun)", 400, { field: "period" });
+    return r;
   }
   if (periodType === "yearly") {
     if (!/^\d{4}$/.test(k)) throw new ServiceError("period must look like 2026 for a yearly target", 400, { field: "period" });
@@ -151,7 +243,7 @@ export const parseTargetInput = (body: any, current?: TargetInput): TargetInput 
   if (name.length > 150) throw new ServiceError("Target name can be at most 150 characters", 400, { field: "name" });
 
   const periodType = (has("periodType") ? String(b.periodType ?? "").trim().toLowerCase() : current?.periodType ?? "") as PeriodType;
-  if (!PERIOD_TYPES.includes(periodType)) throw new ServiceError("periodType must be monthly, quarterly, yearly or custom", 400, { field: "periodType" });
+  if (!PERIOD_TYPES.includes(periodType)) throw new ServiceError("periodType must be weekly, monthly, quarterly, yearly or custom", 400, { field: "periodType" });
 
   let startDate: string;
   let endDate: string;
@@ -168,6 +260,10 @@ export const parseTargetInput = (body: any, current?: TargetInput): TargetInput 
     throw new ServiceError("Choose the target period (startDate and endDate, or period)", 400, { field: "period" });
   }
   if (endDate < startDate) throw new ServiceError("End date must be on or after the start date", 400, { field: "endDate" });
+  // Weeks run Monday to Sunday.
+  if (periodType === "weekly" && (new Date(`${startDate}T00:00:00Z`).getUTCDay() !== 1 || daysInclusive(startDate, endDate) !== 7)) {
+    throw new ServiceError("A weekly target runs Monday to Sunday", 400, { field: "startDate" });
+  }
   if (daysInclusive(startDate, endDate) > MAX_SPAN_DAYS) throw new ServiceError("A target period can be at most 3 years", 400, { field: "endDate" });
 
   const targetAmount = has("targetAmount") ? parseMoney(b.targetAmount) : current?.targetAmount ?? null;

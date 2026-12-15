@@ -77,6 +77,7 @@ const idOf = (req: Request) => Service.parseId(req.params.id, "id");
 
 router.get("/sales-targets/access", tokenCheck, handle(async (req, res) => send(res, 200, "Sales target access", await Service.getMyAccess(callerOf(req)))));
 router.get("/sales-targets/options/assignees", ...gate("create"), handle(async (req, res) => send(res, 200, "Assignees", await Service.getAssigneeOptions(callerOf(req)))));
+router.get("/sales-targets/options/filters", ...gate("view"), handle(async (req, res) => send(res, 200, "Filter options", await Service.getFilterOptions(callerOf(req)))));
 router.get("/sales-targets/mine", ...gate("view"), handle(async (req, res) => send(res, 200, "My sales targets", await Service.getMine(callerOf(req), req.query))));
 router.get("/sales-targets/dashboard", ...gate("view"), handle(async (req, res) => send(res, 200, "Sales target dashboard", await Reports.getDashboard(callerOf(req), req.query))));
 router.get("/sales-targets/team", ...gate("view"), handle(async (req, res) => send(res, 200, "Team performance", await Reports.getTeamPerformance(callerOf(req), req.query))));

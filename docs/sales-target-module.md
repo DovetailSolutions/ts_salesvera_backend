@@ -1,6 +1,6 @@
 # Sales Target Management
 
-Backend: `src/modules/salesTarget/` · migrations `0066`–`0068` · web: `src/pages/salesTargets/` (frontend repo).
+Backend: `src/modules/salesTarget/` · migrations `0066`–`0068`, `0073` (weekly) · web: `src/pages/salesTargets/` (frontend repo).
 
 ## Roles
 
@@ -14,8 +14,11 @@ Permissions (`sales-target`): `view`, `create`, `update`, `export`. Every route 
 
 ## How achievement is calculated
 
-* **Counted orders**: sale orders (`quotations`) of the same company with status **accepted**, whose IST order date (`createdAt`) is inside the target period, owned (`quotations.userId`) by the employee, or for a team target by the manager or anyone below them. An order created from a lead belongs to the lead's owner.
-* **Never counted**: draft, imported, sent, rejected, cancelled and deleted orders, plus leads and quotations / proforma invoices.
+* **Periods** (spec): weekly (ISO weeks, Monday–Sunday, key `2026-W51`), monthly (`2026-12`), quarterly on the **financial year from April** (`2026-Q1` = Apr–Jun 2026 … `2026-Q4` = Jan–Mar 2027), yearly (`2026`) and custom dates. Each target carries `periodKey`, `periodLabel` and `locked` (period ended).
+* **Counted orders**: sale orders (`quotations`) of the same company **as soon as they are created** (status draft, imported, sent or accepted), whose IST order date (`createdAt`) is inside the target period, owned (`quotations.userId`) by the employee, or for a team target by the manager or anyone below them. An order created from a lead belongs to the lead's owner.
+* **Cancellations**: a cancelled, rejected or deleted order is taken off again. The cancellation day is `quotation.cancelledAt` (written by the cancel feature), else the row's `updatedAt`.
+* **Locked periods never change**: an order cancelled **after** its target's period ended still counts in that closed target; its amount is taken off the person's (or team's) **current** target of the same period type — the target whose period holds the cancellation day — provided the order had counted in an earlier target of theirs. `GET /:id/orders` lists these as `kind: "deducted"`.
+* **Never counted**: leads, proforma invoices, and orders cancelled within their own period (listed as `kind: "cancelled"`, struck through).
 * **Amount**: `totalValue`, which is after line discounts and **before GST**. A Tally re-import of the same document (same `guid`) counts once.
 * **Percent**: achieved ÷ target × 100. It is not capped, so over-achievement shows (e.g. 130%).
 * **Remaining**: `max(target − achieved, 0)`.
@@ -52,10 +55,11 @@ Same paths on `/api` (mobile) and `/admin` (web). Responses use `{ success, code
 | Method & path | Permission | Notes |
 |---|---|---|
 | `GET /sales-targets/access` | — | `{ enabled, scope, canCreate, canUpdate, canExport, statuses, definition }` |
+| `GET /sales-targets/options/filters` | view | admin / manager: `{ periodTypes, periods (this/last week, month, quarter; this year, with labels), branches, teams }`; employee 403 |
 | `GET /sales-targets/mine` | view | **Employee "My Sales Target"**: `current`, `currentTargets`, `upcoming`, `history`, `performance.series` (`?group=day\|week\|month`), `recentOrders` |
-| `GET /sales-targets` | view | `?period=2026-12\|2026-Q4\|2026`, `from`, `to`, `periodType`, `status` (comma list), `employeeId`, `teamId`, `managerId`, `departmentId`, `branchId`, `assignmentType`, `search`, `includeCancelled`, `page`, `limit` |
+| `GET /sales-targets` | view | `?period=2026-W51\|2026-12\|2026-Q3\|2026` (quarters: financial year), `from`, `to`, `periodType`, `status` (comma list), `employeeId`, `teamId`, `managerId`, `departmentId`, `branchId`, `assignmentType`, `search`, `includeCancelled`, `page`, `limit` |
 | `GET /sales-targets/:id` | view | target + live progress + `permissions { canEdit, canCancel }` |
-| `GET /sales-targets/:id/orders` | view | the counted sale orders (`leadId` set when the order came from a lead) |
+| `GET /sales-targets/:id/orders` | view | orders and cancellations: `kind` counted / cancelled (struck through) / deducted, `countedAmount`, `note`, plus `summary` (`leadId` set when the order came from a lead) |
 | `GET /sales-targets/:id/history` | view | CREATED / UPDATED / PERIOD_CHANGED / REASSIGNED / CANCELLED with old and new values |
 | `GET /sales-targets/dashboard` | view | `?period`, `managerId`, `employeeId`, `group`: totals, gauge, leaderboard, series, attainment, teams, team targets, at-risk list, recent activity |
 | `GET /sales-targets/team` | view | a manager's team (`?managerId` for admins) |

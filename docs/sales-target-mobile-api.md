@@ -17,6 +17,15 @@ The examples below are real responses from the demo company (trimmed where marke
 
 ---
 
+## What changed (Dec 2026 — now matches the spec PDF)
+
+1. **Weekly targets.** `periodType` can be `weekly`. Weeks run Monday to Sunday; the period key is the ISO week, e.g. `2026-W51` = 14–20 Dec 2026.
+2. **Quarters follow the financial year from April.** `2026-Q1` = Apr–Jun 2026, `2026-Q2` = Jul–Sep, `2026-Q3` = Oct–Dec 2026, `2026-Q4` = **Jan–Mar 2027**. (Before, `2026-Q4` meant Oct–Dec.) Every target now has `periodKey` and a ready `periodLabel` such as `"Q3 FY 2026-27 (Oct–Dec 2026)"` or `"14–20 Dec 2026"`: show `periodLabel`, don't build your own.
+3. **An order counts as soon as it is created** (draft, sent, imported or accepted). A cancelled, rejected or deleted order is taken off again.
+4. **Locked periods never change.** If an order is cancelled after its target's period ended, the old target keeps it, and the amount comes off the person's **current** target of the same period type. Each target has `locked: true` once its period has ended.
+5. **Cancelled orders are returned** by `GET /:id/orders` (`kind: "cancelled"`, `cancelled: true`) so the app can strike them through. See section 5.
+6. **Filters and export for My Team:** `GET /api/sales-targets/options/filters` gives the branches, teams and period choices; pass `branchId` / `managerId` to `/dashboard` and `/team`; `GET /api/sales-targets/export` downloads the Excel file. See section 9.
+
 ## Who sees what in the app
 
 | Role | Sales Target in the app | Sees | Can create / edit |
@@ -26,7 +35,7 @@ The examples below are real responses from the demo company (trimmed where marke
 | Admin / Owner | Web (works on `/api` too) | Whole company | Yes |
 
 - The employee experience is **mobile only**: the web refuses employees with 403 `SALES_TARGET_MOBILE_ONLY`.
-- **How achievement is counted** (show `data.definition` in an info sheet): only **accepted** sale orders dated inside the target period (India time), credited to the order's owner. An order created from a lead counts for the lead owner. The amount is **after discount, before GST**. Drafts, sent, rejected and cancelled orders, leads and quotations never count. The app **never calculates achievement itself**; it always shows the API's numbers.
+- **How achievement is counted** (show `data.definition` in an info sheet): Achieved = sale orders **created** in the target period (India time) **minus orders cancelled**, credited to the order's owner. An order created from a lead counts for the lead owner. The amount is **after discount, before GST**. A cancellation after the period ended leaves that closed period alone and comes off the current target. Leads never count. The app **never calculates achievement itself**; it always shows the API's numbers.
 
 ---
 
@@ -58,7 +67,7 @@ Call this **when the app opens** (and on resume). It never returns 403.
   "canCreate": false,              // show "New target" (managers only if granted)
   "canUpdate": false,              // show Edit / Cancel
   "canExport": false,
-  "periodTypes": ["monthly", "quarterly", "yearly", "custom"],
+  "periodTypes": ["weekly", "monthly", "quarterly", "yearly", "custom"],
   "statuses": [
     { "value": "not_started", "label": "Not Started" },
     { "value": "in_progress", "label": "In Progress" },
@@ -68,7 +77,7 @@ Call this **when the app opens** (and on resume). It never returns 403.
     { "value": "overdue",     "label": "Overdue" },
     { "value": "cancelled",   "label": "Cancelled" }
   ],
-  "definition": "Achieved sales = accepted sale orders dated inside the target period (IST), …"
+  "definition": "Achieved = sale orders created in the target period (IST order date) minus orders cancelled, …"
 }
 ```
 
@@ -118,7 +127,10 @@ curl $BASE/api/sales-targets/94 -H "Authorization: Bearer $TOKEN"
 {
   "id": 94,
   "name": "December sales target",
-  "periodType": "monthly",                 // monthly | quarterly | yearly | custom
+  "periodType": "monthly",                 // weekly | monthly | quarterly | yearly | custom
+  "periodKey": "2026-12",                  // 2026-W51 · 2026-12 · 2026-Q3 (financial year) · 2026 · null for custom
+  "periodLabel": "Dec 2026",               // show this: "14–20 Dec 2026", "Q3 FY 2026-27 (Oct–Dec 2026)", "2026"
+  "locked": false,                         // true once the period has ended (the target never changes again)
   "startDate": "2026-12-01", "endDate": "2026-12-31",
   "targetType": "both",                    // amount | orders | both
   "assignmentType": "employee",            // employee | team
@@ -132,7 +144,7 @@ curl $BASE/api/sales-targets/94 -H "Authorization: Bearer $TOKEN"
   "updatedBy": null,
   "createdAt": "2026-12-15T07:29:17.435Z", "updatedAt": "…",
 
-  "achievedAmount": 86400,                 // from accepted orders (before GST)
+  "achievedAmount": 86400,                 // orders created minus cancelled (before GST)
   "remainingAmount": 0,                    // never below 0; null if not measured
   "amountPercent": 115.2,                  // NOT capped: over-achievement shows > 100
   "achievedOrders": 3,
@@ -157,21 +169,41 @@ curl $BASE/api/sales-targets/94 -H "Authorization: Bearer $TOKEN"
 
 ---
 
-## 5. Orders that counted for a target
+## 5. Orders and cancellations of a target
 
 ```bash
 curl "$BASE/api/sales-targets/94/orders?page=1&limit=20" -H "Authorization: Bearer $TOKEN"
 ```
 
+Newest event first. Each item has a `kind`:
+
+| kind | What it is | `countedAmount` | Show |
+|---|---|---|---|
+| `counted` | Created in this period; counts | `+amount` | normal row |
+| `cancelled` | Created in this period, then cancelled (or rejected / deleted) before it ended | `0` | **struck through** |
+| `deducted` | An older order cancelled during this period, after its own period had ended | `-amount` | red, "− ₹amount" |
+
+A `counted` row with `cancelled: true` was cancelled **after this period ended**: it still counts here because the period is locked (its amount came off the current target instead). Show it normally, with `note`.
+
 ```json
 {
   "items": [
     { "id": 92, "number": "0000000088", "customerName": "LeadTest mxocrexz-2", "status": "accepted",
-      "orderDate": "2026-12-15", "amount": 68500,
+      "orderDate": "2026-12-15", "amount": 80000,
+      "kind": "counted", "counted": true, "cancelled": false, "cancelledOn": null, "countedAmount": 80000, "note": null,
       "leadId": 55,                                   // set when the order came from a lead → badge "From lead"
-      "owner": { "id": 5, "name": "Neha Singh", "email": "employee@salesverademo.com" } }
+      "owner": { "id": 5, "name": "Neha Singh", "email": "employee@salesverademo.com" } },
+    { "id": 95, "number": "0000000091", "customerName": "Sharma Traders", "status": "cancelled",
+      "orderDate": "2026-12-15", "amount": 10000,
+      "kind": "cancelled", "counted": false, "cancelled": true, "cancelledOn": "2026-12-15", "countedAmount": 0,
+      "note": "Cancelled — not counted", "leadId": null, "owner": { "id": 5, "name": "Neha Singh", "email": "…" } },
+    { "id": 71, "number": "0000000070", "customerName": "Gupta & Sons", "status": "cancelled",
+      "orderDate": "2026-11-26", "amount": 30000,
+      "kind": "deducted", "counted": false, "cancelled": true, "cancelledOn": "2026-12-15", "countedAmount": -30000,
+      "note": "Cancelled after its own period ended — taken off this target", "leadId": null, "owner": { "id": 5, "name": "Neha Singh", "email": "…" } }
   ],
-  "pagination": { "page": 1, "limit": 20, "total": 3, "totalPages": 1 }
+  "summary": { "counted": 12, "countedAmount": 640100, "cancelled": 10, "cancelledAmount": 23050, "deducted": 1, "deductedAmount": 30000 },
+  "pagination": { "page": 1, "limit": 20, "total": 23, "totalPages": 2 }
 }
 ```
 
@@ -207,9 +239,9 @@ curl "$BASE/api/sales-targets?period=2026-12&status=at_risk,overdue&page=1&limit
 
 | Query | Meaning |
 |---|---|
-| `period` | `2026-12` (month) · `2026-Q4` (quarter) · `2026` (year) |
+| `period` | `2026-W51` (week, Mon–Sun) · `2026-12` (month) · `2026-Q3` (financial-year quarter: Q1 = Apr–Jun) · `2026` (year) |
 | `from`, `to` | custom range `YYYY-MM-DD` (instead of `period`) |
-| `periodType` | `monthly` · `quarterly` · `yearly` · `custom` |
+| `periodType` | `weekly` · `monthly` · `quarterly` · `yearly` · `custom` |
 | `status` | comma list of progress statuses |
 | `employeeId` | one person (manager) |
 | `assignmentType` | `employee` · `team` |
@@ -258,7 +290,34 @@ The totals add up **employee targets of one period type** (a month → monthly t
 
 ---
 
-## 9. Team performance (manager)
+## 9. Team performance (manager): filters and export
+
+The My Team screen's filters come from one call (admin: whole company; manager: own team; employee: 403):
+
+```bash
+curl "$BASE/api/sales-targets/options/filters" -H "Authorization: Bearer $TOKEN"
+```
+
+```json
+{
+  "periodTypes": [ { "value": "weekly", "label": "Weekly" }, { "value": "monthly", "label": "Monthly" }, … ],
+  "periods": [
+    { "periodType": "weekly", "period": "2026-W51", "name": "This week", "label": "14–20 Dec 2026", "from": "2026-12-14", "to": "2026-12-20" },
+    { "periodType": "monthly", "period": "2026-12", "name": "This month", "label": "Dec 2026", … },
+    { "periodType": "quarterly", "period": "2026-Q3", "name": "This quarter", "label": "Q3 FY 2026-27 (Oct–Dec 2026)", … },
+    …
+  ],
+  "branches": [ { "id": 1, "name": "Head Office" }, { "id": 2, "name": "Chandigarh Branch" } ],
+  "teams": [ { "managerId": 4, "label": "Amit Verma's team", "members": 41 } ]
+}
+```
+
+Pass the choices to `/team` or `/dashboard`: `?period=2026-W51&branchId=2&managerId=4`. Export the same view to Excel:
+
+```bash
+curl -o targets.xlsx "$BASE/api/sales-targets/export?period=2026-W51&branchId=2" -H "Authorization: Bearer $TOKEN"
+# 200, Content-Type application/vnd.openxmlformats-officedocument.spreadsheetml.sheet; needs sales-target:export (managers have it by default)
+```
 
 ```bash
 curl "$BASE/api/sales-targets/team?period=2026-12" -H "Authorization: Bearer $TOKEN"
@@ -294,7 +353,7 @@ curl $BASE/api/sales-targets/options/assignees -H "Authorization: Bearer $TOKEN"
 # Create: one target per selected employee (all or nothing)
 curl -X POST $BASE/api/sales-targets -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{
   "name": "December sales target",
-  "periodType": "monthly", "period": "2026-12",          # quarterly → "2026-Q4", yearly → "2026", custom → startDate + endDate
+  "periodType": "monthly", "period": "2026-12",          # weekly → "2026-W51", quarterly → "2026-Q3" (FY), yearly → "2026", custom → startDate + endDate
   "targetAmount": 75000, "targetOrderCount": 3,          # at least one > 0; leave one out to not measure it
   "assignmentType": "employee", "employeeIds": [5, 53],  # or "assignmentType": "team", "teamManagerId": 4
   "description": "optional"
@@ -335,7 +394,7 @@ Sales Target notifications use the existing list (`GET /api/notifications`), soc
 | `at_risk` | Manager, weekly (only if enabled on the server) |
 
 Tapping one opens **Target Details** for `data.targetId`. In push payloads every value is a string, so convert it to an int.
-Socket event `sales_target_updated` `{ targetId }` means the achievement changed (an order was accepted or cancelled). Refresh the open target or home screen.
+Socket event `sales_target_updated` `{ targetId }` means the achievement changed (an order was created or cancelled). Refresh the open target or home screen.
 
 ---
 
@@ -395,14 +454,17 @@ SCREENS
    - Header, assignee (or team label), dates, status chip, progress bar with expected marker,
      metric grid: Target amount, Achieved (amountPercent), Remaining, Target orders, Completed
      (orderPercent), Remaining orders, days left; description; "Set by X on date".
-   - Tab "Counted orders": GET /:id/orders, paginated (infinite scroll, limit 20), row = number,
+   - Tab "Orders": GET /:id/orders, paginated (infinite scroll, limit 20), row = number,
      date, customer, amount, "From lead" badge when leadId, owner name (team targets).
+     kind "cancelled" → strike the row through (not counted); kind "deducted" → red "− ₹amount"
+     with the note; show item.note under the row when present.
    - Tab "History": GET /:id/history timeline (CREATED, UPDATED, PERIOD_CHANGED, REASSIGNED,
      CANCELLED) with actor + IST date-time; for changes show "field: old → new".
    - Buttons only from data.permissions: Edit (canEdit), Cancel target (canCancel, confirm dialog).
 3. Team Targets (manager):
-   - Dashboard tab (GET /api/sales-targets/dashboard?period=…): period selector (This month,
-     Last month, This quarter, This year), KPI cards (Target, Achieved with salesChange arrow,
+   - Dashboard tab (GET /api/sales-targets/dashboard?period=…): period selector, branch and team
+     filters, all from GET /api/sales-targets/options/filters (show each period's "name · label");
+     an Export button (GET /api/sales-targets/export with the same filters, save/share the .xlsx); KPI cards (Target, Achieved with salesChange arrow,
      Remaining, Orders x/y, Days left), half-gauge with gauge.percent and change vs last period,
      status counts, leaderboard (rank, avatar, name, orders, sales, progress bar, chip) with search,
      sales bar chart from series (Daily / Weekly / Monthly) with a dashed target-pace line, team
@@ -411,8 +473,8 @@ SCREENS
    - Tap a person → Employee Targets (GET /api/sales-targets/employees/:userId), same layout as
      screen 1 for that person.
 4. New / Edit target (manager, only with permission):
-   - Name; period type (Monthly / Quarterly / Yearly / Custom); period picker (month, quarter or
-     year) or start + end dates for Custom (end ≥ start); target amount (₹, before GST); target
+   - Name; period type (Weekly / Monthly / Quarterly / Yearly / Custom); period picker (week
+     Mon–Sun "2026-W51", month, financial-year quarter "2026-Q3" = Oct–Dec, or year) or start + end dates for Custom (end ≥ start); target amount (₹, before GST); target
      orders (whole number); at least one of the two > 0.
    - Assign to: Employees (multi-select with search, from /options/assignees) or Team (single).
    - POST /api/sales-targets (multi-select creates one target each) or PATCH /:id (only changed

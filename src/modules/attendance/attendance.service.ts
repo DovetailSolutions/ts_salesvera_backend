@@ -13,12 +13,13 @@ import { findEffectiveVehicleAllowanceRateForDate } from "../company/company.ser
 import * as AttendanceRepo from "./attendance.repository";
 import { isValidCoordinate, recordTravelSegment, calculateDrivingDistanceKm, parseDistanceStringToKm, getSalesPersonTravelSummary, getSalesPersonTravelSummaryRange, isPlausibleLeg } from "./travelDistance.service";
 import { resolveAttendanceLocationName } from "./locationName.service";
-import { Attendance, Meeting, MeetingUser, Company, SalesPersonTravelLog, User, Leave, CompanyLeave, EmployeeExtraDetails } from "../../config/dbConnection";
+import { Attendance, Meeting, MeetingUser, Company, SalesPersonTravelLog, User, Leave, CompanyLeave, EmployeeExtraDetails, EmployeeLeaveTypeBalance, sequelize } from "../../config/dbConnection";
 import * as AttendanceSecurity from "../attendanceSecurity/attendanceSecurity.service";
 import { resolvePolicy, shiftWindowOn, getMyPolicySummary } from "../attendancePolicy/attendancePolicy.service";
 import { classifyAttendanceDay } from "../attendancePolicy/attendancePolicy.classifier";
 import { isFlexibleTiming } from "../attendancePolicy/attendancePolicy.config";
 import { recordCompOffForDay } from "../compOff/compOff.service";
+import { countLeaveRequestDays, inferLegacyLeaveTypeEnum, isUnpaidLeaveType, resolveLeaveTypeBalance } from "../leave/leave.service";
 
 // ============================================================
 // Attendance service — validation + orchestration. Byte-for-byte port of the
@@ -199,7 +200,7 @@ export const markAttendancePresent = async (loggedInId: number, callerCompanyId:
   if (markPolicy?.config.manualCorrectionRequiresReason && !reasonText) {
     throw new ServiceError("A reason is required for manual attendance corrections under your company's attendance policy");
   }
-  const manualReason = `${MANUAL_REASON_PREFIX} marked ${status.replace("_", " ")} by admin${reasonText ? ` — ${reasonText}` : ""}`;
+  let manualReason = `${MANUAL_REASON_PREFIX} marked ${status.replace("_", " ")} by admin${reasonText ? ` — ${reasonText}` : ""}`;
 
   const existing = await AttendanceRepo.findAttendanceForDate(employeeId, attendanceDate);
 
@@ -213,6 +214,66 @@ export const markAttendancePresent = async (loggedInId: number, callerCompanyId:
         `This employee is marked "${existing.status}" on ${attendanceDate}. Reject/cancel the leave first before marking ${status.replace("_", " ")}.`
       );
     }
+  }
+
+  // ── Leave balance ─────────────────────────────────────────────────────
+  // A paid leave marked here is taken from the employee's balance for that
+  // leave type, the same way an approved leave request is (approveLeave):
+  // half-day types take 0.5, unpaid types take nothing, and it is refused
+  // when not enough days remain. The reason records what was taken
+  // ("(1 day from Casual Leave)") so re-marking the day another leave type
+  // gives exactly that back. Days that came from a leave request are left
+  // alone: that request already took them and gives them back if cancelled.
+  const taken = existing && LEAVE_STATUSES.includes(existing.status) ? parseTakenLeave(existing.statusReason) : null;
+  const fromLeaveRequest = !!existing && LEAVE_STATUSES.includes(existing.status) && !isManualLeaveMark(existing.statusReason);
+  const takeDays = status === "leave" && !fromLeaveRequest && !isUnpaidLeaveType(leaveTypeRow)
+    ? countLeaveRequestDays({ leave_type: inferLegacyLeaveTypeEnum(leaveTypeRow.leaveName), from_date: attendanceDate, to_date: attendanceDate })
+    : 0;
+  if (takeDays > 0) {
+    manualReason = `${manualReason} (${takeDays} day${takeDays === 1 ? "" : "s"} from ${leaveTypeRow.leaveName})`;
+  }
+
+  return sequelize.transaction(async (t) => {
+    const year = Number(attendanceDate.slice(0, 4));
+    const balanceFor = async (companyLeaveId: number) => {
+      let row: any = await EmployeeLeaveTypeBalance.findOne({
+        where: { employeeId: Number(employeeId), companyLeaveId, year },
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
+      if (!row) {
+        const type = companyLeaveId === leaveTypeRow?.id ? leaveTypeRow : await CompanyLeave.findByPk(companyLeaveId, { transaction: t });
+        if (type) {
+          await resolveLeaveTypeBalance(Number(employeeId), type, year, loggedInId);
+          row = await EmployeeLeaveTypeBalance.findOne({ where: { employeeId: Number(employeeId), companyLeaveId, year }, transaction: t, lock: t.LOCK.UPDATE });
+        }
+      }
+      return row;
+    };
+    // Give back what an earlier admin mark of this day took.
+    if (taken && existing?.companyLeaveId) {
+      const prev = await balanceFor(Number(existing.companyLeaveId));
+      if (prev) {
+        prev.used = Math.max(0, (prev.used || 0) - taken);
+        await prev.save({ transaction: t });
+      }
+    }
+    if (takeDays > 0) {
+      const bal = await balanceFor(Number(leaveTypeRow.id));
+      const remaining = bal ? (bal.allocated || 0) + (bal.carriedForward || 0) - (bal.used || 0) : 0;
+      if (!bal || remaining < takeDays) {
+        throw new ServiceError(
+          `Not enough ${leaveTypeRow.leaveName} balance for ${employee?.firstName || "this employee"} — ${Math.max(0, remaining)} day(s) left, ${takeDays} needed`
+        );
+      }
+      bal.used = (bal.used || 0) + takeDays;
+      await bal.save({ transaction: t });
+    }
+    return writeMarkedAttendance(t);
+  });
+
+  async function writeMarkedAttendance(t: any) {
+  if (existing) {
     existing.status = fields.status as any;
     existing.companyLeaveId = fields.companyLeaveId;
     // FIX: dayType used to be updated only inside the "no real punch yet"
@@ -243,11 +304,11 @@ export const markAttendancePresent = async (loggedInId: number, callerCompanyId:
       existing.working_hours = fields.workingHours;
       existing.overtime = fields.overtime;
     }
-    await existing.save();
+    await existing.save({ transaction: t });
     return existing;
   }
 
-  return AttendanceRepo.createAttendanceRecord({
+  return Attendance.create({
     employee_id: employeeId,
     date: attendanceDate,
     punch_in: fields.punchIn,
@@ -258,8 +319,18 @@ export const markAttendancePresent = async (loggedInId: number, callerCompanyId:
     status: fields.status,
     companyLeaveId: fields.companyLeaveId,
     statusReason: manualReason,
-  } as any);
+  } as any, { transaction: t });
+  }
 };
+
+// "Manual: marked leave by admin … (1 day from Casual Leave)" → 1. Admin
+// leave marks made before balance deduction existed carry no such tag and
+// never took any days, so nothing is given back for them.
+const parseTakenLeave = (reason: unknown): number | null => {
+  const m = String(reason || "").match(/\((\d+(?:\.\d+)?) days? from [^()]*\)$/);
+  return m && isManualLeaveMark(reason) ? Number(m[1]) : null;
+};
+const isManualLeaveMark = (reason: unknown) => String(reason || "").startsWith(`${MANUAL_REASON_PREFIX} marked leave by admin`);
 
 // Builds the Attendance fields for each of the single-mark outcomes:
 // - present: shift-derived full day (unchanged from before this status

@@ -150,7 +150,7 @@ export const recalculateTarget = async (targetId: number): Promise<{ credited: n
                 "reverseReason" = CASE
                   WHEN :cancelled THEN 'target_cancelled'
                   WHEN q."id" IS NULL THEN 'order_deleted'
-                  WHEN q."status" <> 'accepted' THEN 'order_' || q."status"
+                  WHEN q."status" IN ('cancelled', 'rejected', 'deleted') THEN 'order_' || q."status"
                   ELSE 'no_longer_in_period_or_owner' END
            FROM "sales_target_orders" s2
            LEFT JOIN "quotations" q ON q."id" = s2."quotationId"
@@ -209,10 +209,11 @@ const targetsForOrder = async (order: any): Promise<number[]> => {
     const rows: any[] = await sequelize.query(
       `SELECT "id" FROM "sales_targets"
         WHERE "companyId" = :companyId AND "status" = 'active'
-          AND (:day)::date BETWEEN "startDate" AND "endDate"
+          -- the order's own period, and today's (a late cancellation comes off the running target)
+          AND ((:day)::date BETWEEN "startDate" AND "endDate" OR (:today)::date BETWEEN "startDate" AND "endDate")
           AND ("employeeId" = :userId OR "teamManagerId" IN (:teamIds))`,
       {
-        replacements: { companyId, userId, teamIds: [userId, ...managers], day: istToday(order?.createdAt ? new Date(order.createdAt) : new Date()) },
+        replacements: { companyId, userId, teamIds: [userId, ...managers], day: istToday(order?.createdAt ? new Date(order.createdAt) : new Date()), today: istToday() },
         type: QueryTypes.SELECT,
       }
     );
