@@ -282,6 +282,41 @@ async function getSalePersonChatUserIds(userId: number): Promise<number[]> {
   return Array.from(result);
 }
 
+
+// ── Pinned messages (WhatsApp-style) ──────────────────────────────────────
+const PIN_LIMIT = 3;
+const PIN_DURATIONS: Record<string, number> = { "24h": 24 * 3600e3, "7d": 7 * 86400e3, "30d": 30 * 86400e3 };
+
+/** Active (not expired) pins of a chat, oldest first, with the pinned message. */
+async function loadPins(chatRoomId: number) {
+  const rows = (await sequelize.query(
+    `SELECT p."messageId", p."pinnedBy", p."createdAt" AS "pinnedAt", p."expiresAt",
+            TRIM(CONCAT(COALESCE(u."firstName", ''), ' ', COALESCE(u."lastName", ''))) AS "pinnedByName",
+            m."message", m."mediaType", m."mediaUrl", m."fileName", m."senderId",
+            TRIM(CONCAT(COALESCE(s."firstName", ''), ' ', COALESCE(s."lastName", ''))) AS "senderName"
+       FROM "chat_pinned_messages" p
+       JOIN "messages" m ON m."id" = p."messageId"
+       LEFT JOIN "users" u ON u."id" = p."pinnedBy"
+       LEFT JOIN "users" s ON s."id" = m."senderId"
+      WHERE p."chatRoomId" = :room AND p."expiresAt" > NOW()
+      ORDER BY p."createdAt" ASC`,
+    { replacements: { room: chatRoomId }, type: QueryTypes.SELECT }
+  )) as any[];
+  return rows.map((r) => ({
+    messageId: r.messageId,
+    pinnedBy: { id: r.pinnedBy, name: r.pinnedByName || "Someone" },
+    pinnedAt: r.pinnedAt,
+    expiresAt: r.expiresAt,
+    message: {
+      id: r.messageId, message: r.message, mediaType: r.mediaType, mediaUrl: r.mediaUrl,
+      fileName: r.fileName, senderId: r.senderId, senderName: r.senderName || null,
+    },
+  }));
+}
+
+// One emoji (incl. skin tones / ZWJ sequences / flags), nothing else.
+const EMOJI_RE = /^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}|\p{Emoji_Modifier}|\u200d|\ufe0f|\u20e3|[#*0-9])+$/u;
+
 export const initChatSocket = (io: Server) => {
   // ---------- 🔐 AUTH + PERMISSION MIDDLEWARE ----------
   // FIX: connection is rejected if the user lacks chat:read permission.
@@ -515,20 +550,23 @@ export const initChatSocket = (io: Server) => {
           });
         }
 
+        // A reply may only quote a message from this same chat.
+        const quoted = replyTo
+          ? await Message.findOne({
+              where: { id: Number(replyTo) || 0, chatRoomId: room.id },
+              attributes: ["id", "message", "mediaUrl", "mediaType", "fileName", "senderId"],
+            })
+          : null;
+
         const newMessage = await Message.create({
           chatRoomId: room.id,
           senderId: userId,
           message,
-          replyTo: replyTo ?? null,
+          replyTo: quoted ? quoted.id : null,
         });
 
         // Attach quoted message data so frontend can render WhatsApp-style reply preview
-        let replyToMessage: any = null;
-        if (replyTo) {
-          replyToMessage = await Message.findByPk(replyTo, {
-            attributes: ["id", "message", "mediaUrl", "mediaType", "fileName", "senderId"],
-          });
-        }
+        const replyToMessage: any = quoted;
 
         // FIX: the raw Message row only carries `chatRoomId` (the numeric
         // DB FK), never the string `roomId` the frontend joined/tracks the
@@ -680,6 +718,14 @@ export const initChatSocket = (io: Server) => {
           mediaType = "document";
         }
 
+        // A reply may only quote a message from this same chat.
+        const quoted = replyTo
+          ? await Message.findOne({
+              where: { id: Number(replyTo) || 0, chatRoomId: room.id },
+              attributes: ["id", "message", "mediaUrl", "mediaType", "fileName", "senderId"],
+            })
+          : null;
+
         const newMessage = await Message.create({
           chatRoomId: room.id,
           senderId: userId,
@@ -687,16 +733,11 @@ export const initChatSocket = (io: Server) => {
           mediaUrl,
           mediaType,
           fileName: fileName ?? null,
-          replyTo: replyTo ?? null,
+          replyTo: quoted ? quoted.id : null,
         });
 
         // Attach quoted message data so frontend can render WhatsApp-style reply preview
-        let replyToMessage: any = null;
-        if (replyTo) {
-          replyToMessage = await Message.findByPk(replyTo, {
-            attributes: ["id", "message", "mediaUrl", "mediaType", "fileName", "senderId"],
-          });
-        }
+        const replyToMessage: any = quoted;
 
         const sender = await User.findByPk(userId, {
           attributes: ["id", "firstName", "lastName", "email"],
@@ -764,8 +805,28 @@ export const initChatSocket = (io: Server) => {
     // 🟦 FORWARD MESSAGE  (copy a message into another room)
     // --------------------------------------------------------
     // Payload: { messageId, toRoomId }
-    socket.on("forwardMessage", async ({ messageId, toRoomId }) => {
+    // --------------------------------------------------------
+    // 🟦 FORWARD A MESSAGE (WhatsApp-style)
+    //    { messageId, toRoomIds: string[] (max 5) }   — toRoomId (one) still works
+    //    A room id like "3-5" is a private chat with that person; it is created
+    //    if the two have never chatted.
+    // --------------------------------------------------------
+    socket.on("forwardMessage", async ({ messageId, toRoomId, toRoomIds }) => {
       try {
+        const targets: string[] = [
+          ...new Set(
+            (Array.isArray(toRoomIds) ? toRoomIds : toRoomId ? [toRoomId] : [])
+              .map((r: any) => String(r ?? "").trim())
+              .filter(Boolean)
+          ),
+        ];
+        if (!targets.length) {
+          return socket.emit("errorMessage", { error: "Choose at least one chat to forward to." });
+        }
+        if (targets.length > 5) {
+          return socket.emit("errorMessage", { error: "You can forward to up to 5 chats at a time." });
+        }
+
         const originalMsg = await Message.findByPk(messageId);
         if (!originalMsg) {
           return socket.emit("errorMessage", { error: "Original message not found" });
@@ -782,31 +843,95 @@ export const initChatSocket = (io: Server) => {
           return socket.emit("errorMessage", { error: "You are not a member of the source room" });
         }
 
-        const targetRoom = await ChatRoom.findOne({ where: { roomId: toRoomId } });
-        if (!targetRoom) {
-          return socket.emit("errorMessage", { error: "Target room not found" });
+        const sender = (await User.findByPk(userId, {
+          attributes: ["id", "firstName", "lastName", "email"],
+        })) as any;
+        const senderName = sender ? `${sender.firstName ?? ""} ${sender.lastName ?? ""}`.trim() || "Someone" : "Someone";
+
+        const sent: string[] = [];
+        const failed: { roomId: string; error: string }[] = [];
+
+        for (const target of targets) {
+          // Resolve / create the target room and check the caller may post there.
+          let targetRoom = await ChatRoom.findOne({ where: { roomId: target } });
+          const pair = target.split("-").map(Number);
+          const isPrivatePair =
+            pair.length === 2 && pair.every((n) => Number.isInteger(n) && n > 0) && pair.includes(Number(userId)) && pair[0] !== pair[1];
+
+          if (!targetRoom || targetRoom.type !== "group") {
+            if (!isPrivatePair) {
+              failed.push({ roomId: target, error: "Chat not found" });
+              continue;
+            }
+            const otherId = pair.find((n) => n !== Number(userId))!;
+            const outside = await membersOutsideCompany([otherId], socket.data.user?.companyId);
+            const other = await User.findByPk(otherId, { attributes: ["id", "status"] });
+            if (outside.length || !other || (other as any).status === "delete") {
+              failed.push({ roomId: target, error: "You can't message this person" });
+              continue;
+            }
+            if (!targetRoom) targetRoom = await ChatRoom.create({ roomId: target, type: "private" });
+            // Both people belong to a private chat, so the receiver gets it live
+            // and in their chat list even if they never opened it.
+            for (const uid of [Number(userId), otherId]) {
+              const exists = await ChatParticipant.findOne({ where: { chatRoomId: targetRoom.id, userId: uid } });
+              if (!exists) await ChatParticipant.create({ chatRoomId: targetRoom.id, userId: uid });
+            }
+          } else {
+            const isParticipant = await ChatParticipant.findOne({
+              where: { chatRoomId: targetRoom.id, userId },
+            });
+            if (!isParticipant) {
+              failed.push({ roomId: target, error: "You are not a member of this group" });
+              continue;
+            }
+          }
+
+          const forwarded = await Message.create({
+            chatRoomId: targetRoom.id,
+            senderId: userId,
+            message: originalMsg.message ?? null,
+            mediaUrl: originalMsg.mediaUrl ?? null,
+            mediaType: originalMsg.mediaType ?? null,
+            fileName: originalMsg.fileName ?? null,
+            replyTo: null,
+            isForwarded: true,
+          });
+
+          await (targetRoom as any).changed("updatedAt", true);
+          await targetRoom.save().catch(() => {});
+
+          const participants = await ChatParticipant.findAll({ where: { chatRoomId: targetRoom.id } });
+          const payload = {
+            ...forwarded.toJSON(),
+            roomId: target,
+            forwarded: true,
+            replyToMessage: null,
+            reactions: [],
+            Sender: sender ? sender.toJSON() : { id: userId, firstName: "User" },
+          };
+          io.to(target)
+            .to(participants.map((p) => `user_${p.userId}`))
+            .emit(forwarded.mediaUrl ? "receiveFileMessage" : "receiveMessage", payload);
+
+          // Same notification as a normal message, marked as forwarded.
+          const isGroupChat = targetRoom.type === "group";
+          const preview = forwarded.message ?? "📎 Media message";
+          for (const p of participants) {
+            if (p.userId === userId) continue;
+            await sendNotification({
+              receiverId: p.userId,
+              senderId: userId,
+              type: "chat",
+              title: isGroupChat ? targetRoom.groupName || "Group" : `New message from ${senderName}`,
+              body: isGroupChat ? `${senderName}: ↪ ${preview}` : `↪ ${preview}`,
+              data: { roomId: target, messageId: String(forwarded.id), event: "forwarded" },
+            });
+          }
+          sent.push(target);
         }
 
-        const isParticipant = await ChatParticipant.findOne({
-          where: { chatRoomId: targetRoom.id, userId },
-        });
-        if (!isParticipant) {
-          return socket.emit("errorMessage", { error: "You are not a member of the target room" });
-        }
-
-        const forwarded = await Message.create({
-          chatRoomId: targetRoom.id,
-          senderId: userId,
-          message: originalMsg.message ?? null,
-          mediaUrl: originalMsg.mediaUrl ?? null,
-          mediaType: originalMsg.mediaType ?? null,
-          fileName: originalMsg.fileName ?? null,
-          replyTo: null,
-        });
-
-        io.to(toRoomId).emit("receiveFileMessage", { ...forwarded.toJSON(), roomId: toRoomId, forwarded: true });
-
-        socket.emit("forwardMessage", { success: true, messageId: forwarded.id });
+        socket.emit("forwardMessage", { success: sent.length > 0, sent, failed });
       } catch (error) {
         console.error("Forward message error:", error);
         socket.emit("errorMessage", { error: "Failed to forward message" });
@@ -904,8 +1029,15 @@ export const initChatSocket = (io: Server) => {
         await msg.destroy();
 
         if (room) {
-          io.to(room.roomId).emit("Deleted", {
-            id: data.id,
+          // Room + every participant's user room, so members who haven't
+          // opened this chat right now also drop the message.
+          const participants = await ChatParticipant.findAll({
+            where: { chatRoomId },
+            attributes: ["userId"],
+          });
+          io.to(room.roomId).to(participants.map((p) => `user_${p.userId}`)).emit("Deleted", {
+            id: msg.id,
+            roomId: room.roomId,
             fileName,
             mediaUrl,
             mediaType,
@@ -913,6 +1045,91 @@ export const initChatSocket = (io: Server) => {
         }
       } catch (error) {
         console.error("Error deleting message:", error);
+      }
+    });
+
+    // --------------------------------------------------------
+    // 🟦 PIN / UNPIN A MESSAGE (any member, visible to everyone in the chat)
+    //    pinMessage   { id, duration: "24h" | "7d" | "30d" }  (default 7d)
+    //    unpinMessage { id }
+    //    Both broadcast "pinnedUpdated" { roomId, pins }.
+    // --------------------------------------------------------
+    const pinTarget = async (rawId: any) => {
+      const id = Number(rawId);
+      if (!Number.isInteger(id) || id <= 0) return null;
+      const msg = await Message.findByPk(id, { attributes: ["id", "chatRoomId"] });
+      if (!msg) return null;
+      const member = await ChatParticipant.findOne({ where: { chatRoomId: msg.chatRoomId, userId }, attributes: ["id"] });
+      if (!member) {
+        socket.emit("errorMessage", { error: "You are not a member of this chat." });
+        return null;
+      }
+      return msg;
+    };
+
+    const broadcastPins = async (chatRoomId: number) => {
+      const room = await ChatRoom.findByPk(chatRoomId, { attributes: ["roomId"] });
+      if (!room) return;
+      const participants = await ChatParticipant.findAll({ where: { chatRoomId }, attributes: ["userId"] });
+      io.to(room.roomId)
+        .to(participants.map((p) => `user_${p.userId}`))
+        .emit("pinnedUpdated", { roomId: room.roomId, pins: await loadPins(chatRoomId) });
+    };
+
+    socket.on("pinMessage", async (data) => {
+      try {
+        const msg = await pinTarget(data?.id);
+        if (!msg) return;
+        const ms = PIN_DURATIONS[String(data?.duration || "7d")];
+        if (!ms) return socket.emit("errorMessage", { error: "Choose 24 hours, 7 days or 30 days." });
+        const expiresAt = new Date(Date.now() + ms);
+
+        // Clear expired pins, then make room: a 4th pin replaces the oldest.
+        await sequelize.query(
+          `DELETE FROM "chat_pinned_messages" WHERE "chatRoomId" = :room AND "expiresAt" <= NOW()`,
+          { replacements: { room: msg.chatRoomId } }
+        );
+        const [{ n }] = (await sequelize.query(
+          `SELECT COUNT(*)::int AS n FROM "chat_pinned_messages" WHERE "chatRoomId" = :room AND "messageId" <> :id`,
+          { replacements: { room: msg.chatRoomId, id: msg.id }, type: QueryTypes.SELECT }
+        )) as { n: number }[];
+        if (n >= PIN_LIMIT) {
+          await sequelize.query(
+            `DELETE FROM "chat_pinned_messages" WHERE "id" IN (
+               SELECT "id" FROM "chat_pinned_messages"
+                WHERE "chatRoomId" = :room AND "messageId" <> :id
+                ORDER BY "createdAt" ASC LIMIT :extra)`,
+            { replacements: { room: msg.chatRoomId, id: msg.id, extra: n - PIN_LIMIT + 1 } }
+          );
+        }
+
+        // Re-pinning the same message refreshes its time and moves it to newest.
+        await sequelize.query(
+          `INSERT INTO "chat_pinned_messages" ("chatRoomId", "messageId", "pinnedBy", "expiresAt")
+           VALUES (:room, :id, :uid, :exp)
+           ON CONFLICT ("chatRoomId", "messageId")
+           DO UPDATE SET "pinnedBy" = EXCLUDED."pinnedBy", "expiresAt" = EXCLUDED."expiresAt", "createdAt" = NOW()`,
+          { replacements: { room: msg.chatRoomId, id: msg.id, uid: userId, exp: expiresAt } }
+        );
+        await broadcastPins(msg.chatRoomId);
+      } catch (error) {
+        console.error("Error pinning message:", error);
+        socket.emit("errorMessage", { error: "Failed to pin message" });
+      }
+    });
+
+    socket.on("unpinMessage", async (data) => {
+      try {
+        const msg = await pinTarget(data?.id);
+        if (!msg) return;
+        await sequelize.query(
+          `DELETE FROM "chat_pinned_messages" WHERE "chatRoomId" = :room AND "messageId" = :id`,
+          { replacements: { room: msg.chatRoomId, id: msg.id } }
+        );
+        await broadcastPins(msg.chatRoomId);
+      } catch (error) {
+        console.error("Error unpinning message:", error);
+        socket.emit("errorMessage", { error: "Failed to unpin message" });
       }
     });
 
@@ -984,6 +1201,7 @@ export const initChatSocket = (io: Server) => {
         });
 
         const reactionsByMsg = await loadReactions(result.rows.map((m: any) => m.id));
+        const pins = chatRoom ? await loadPins(chatRoom.id) : [];
         const messages = result.rows.map((msg: any) => {
           const plain = msg.get({ plain: true });
           const { repliedMessage, ...rest } = plain;
@@ -1000,6 +1218,7 @@ export const initChatSocket = (io: Server) => {
           totalPages: Math.ceil(result.count / limit),
           currentPage: page,
           data: messages,
+          pins,
         });
       } catch (error) {
         console.log("Error in mychats:", error);
@@ -1603,18 +1822,25 @@ export const initChatSocket = (io: Server) => {
     // Everyone in the room gets "messageReaction" with the full list.
     socket.on("reactMessage", async ({ messageId, emoji }) => {
       try {
-        const msg = await Message.findByPk(messageId, { attributes: ["id", "chatRoomId"] });
+        const msg = await Message.findByPk(messageId, {
+          attributes: ["id", "chatRoomId", "senderId", "message", "mediaType", "fileName"],
+        });
         if (!msg) return socket.emit("errorMessage", { error: "Message not found." });
         const member = await groupMembership(msg.chatRoomId, userId);
         if (!member) return socket.emit("errorMessage", { error: "You are not a member of this chat." });
 
         const clean = typeof emoji === "string" ? emoji.trim().slice(0, 32) : "";
+        // Only a real emoji (skin tones, flags and ZWJ sequences included).
+        if (clean && !EMOJI_RE.test(clean)) {
+          return socket.emit("errorMessage", { error: "Please choose an emoji." });
+        }
         const [existing]: any[] = await sequelize.query(
           `SELECT "emoji" FROM "message_reactions" WHERE "messageId" = :mid AND "userId" = :uid`,
           { replacements: { mid: msg.id, uid: userId }, type: QueryTypes.SELECT },
         );
 
-        if (!clean || existing?.emoji === clean) {
+        const removing = !clean || existing?.emoji === clean;
+        if (removing) {
           await sequelize.query(
             `DELETE FROM "message_reactions" WHERE "messageId" = :mid AND "userId" = :uid`,
             { replacements: { mid: msg.id, uid: userId } },
@@ -1629,7 +1855,7 @@ export const initChatSocket = (io: Server) => {
           );
         }
 
-        const room = await ChatRoom.findByPk(msg.chatRoomId, { attributes: ["roomId"] });
+        const room = await ChatRoom.findByPk(msg.chatRoomId, { attributes: ["roomId", "type", "groupName"] });
         const participants = await ChatParticipant.findAll({
           where: { chatRoomId: msg.chatRoomId },
           attributes: ["userId"],
@@ -1643,6 +1869,33 @@ export const initChatSocket = (io: Server) => {
           reactions,
           reactedBy: userId,
         });
+
+        // Tell the message's sender (like WhatsApp) when someone else adds
+        // or changes a reaction. Removing one never notifies.
+        if (!removing && room && Number(msg.senderId) !== Number(userId)) {
+          const reactor = (await User.findByPk(userId, { attributes: ["firstName", "lastName"] })) as any;
+          const reactorName = reactor
+            ? `${reactor.firstName ?? ""} ${reactor.lastName ?? ""}`.trim() || "Someone"
+            : "Someone";
+          // Drop paired *bold* / _italic_ / ~strike~ / `code` markers only, so a
+          // lone "_" in a link or snake_case name stays.
+          const raw = (msg.message ?? "").replace(/([*_~`])([^*_~`\n]+)\1/g, "$2").replace(/\s+/g, " ").trim();
+          const snippet = raw
+            ? `"${raw.length > 60 ? raw.slice(0, 60) + "…" : raw}"`
+            : msg.mediaType?.startsWith("image") ? "your photo"
+            : msg.mediaType?.startsWith("video") ? "your video"
+            : msg.mediaType?.startsWith("audio") ? "your audio"
+            : msg.fileName ? "your file" : "your message";
+          const isGroupChat = (room as any).type === "group";
+          await sendNotification({
+            receiverId: msg.senderId,
+            senderId: userId,
+            type: "chat",
+            title: isGroupChat ? ((room as any).groupName || "Group") : `${reactorName} reacted ${clean}`,
+            body: isGroupChat ? `${reactorName} reacted ${clean} to ${snippet}` : `Reacted ${clean} to ${snippet}`,
+            data: { event: "reaction", roomId: room.roomId, messageId: String(msg.id), emoji: clean, reactorId: String(userId) },
+          });
+        }
       } catch (error) {
         console.error("React message error:", error);
         socket.emit("errorMessage", { error: "Unable to react to message." });
