@@ -5,6 +5,11 @@ export class ChatParticipant extends Model {
   public chatRoomId!: number;
   public userId!: number;
   public role!: "member" | "admin";
+  // When this member last read the room; drives per-member group unread counts.
+  public lastReadAt!: Date | null;
+  // Per-member group preferences.
+  public isPinned!: boolean;
+  public isMuted!: boolean;
 
   static initModel(sequelize: Sequelize) {
     ChatParticipant.init(
@@ -25,6 +30,20 @@ export class ChatParticipant extends Model {
         role: {
           type: DataTypes.ENUM("member", "admin"),
           defaultValue: "member",
+        },
+        lastReadAt: {
+          type: DataTypes.DATE,
+          allowNull: true,
+        },
+        isPinned: {
+          type: DataTypes.BOOLEAN,
+          allowNull: false,
+          defaultValue: false,
+        },
+        isMuted: {
+          type: DataTypes.BOOLEAN,
+          allowNull: false,
+          defaultValue: false,
         },
       },
       {

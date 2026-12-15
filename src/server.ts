@@ -220,6 +220,11 @@ const server = http.createServer(app);
 
 // Initialize socket.io
 const io = new Server(server, {
+  // Chat files and voice notes arrive as base64 inside one socket event
+  // (sendFileMessage). The 1 MB default silently dropped — and disconnected
+  // on — anything over ~750 KB of real file. 16 MB covers 5-minute voice
+  // notes and normal photos/documents.
+  maxHttpBufferSize: 16 * 1024 * 1024,
   cors: {
     origin: true, // reflect request origin — required when credentials: true (can't combine with "*")
     credentials: true,

@@ -37,6 +37,51 @@ const membersOutsideCompany = async (memberIds: any[], companyId: any): Promise<
   });
 };
 
+// ── Group chat helpers ─────────────────────────────────────────────────────
+
+type ReactionRow = { emoji: string; userId: number; firstName: string | null; lastName: string | null };
+
+/** Reactions for the given messages, keyed by message id. */
+const loadReactions = async (messageIds: number[]): Promise<Map<number, ReactionRow[]>> => {
+  const out = new Map<number, ReactionRow[]>();
+  const ids = messageIds.map(Number).filter((n) => Number.isFinite(n));
+  if (ids.length === 0) return out;
+  const rows: any[] = await sequelize.query(
+    `SELECT mr."messageId", mr."emoji", mr."userId", u."firstName", u."lastName"
+       FROM "message_reactions" mr
+       LEFT JOIN "users" u ON u.id = mr."userId"
+      WHERE mr."messageId" IN (:ids)
+      ORDER BY mr."createdAt"`,
+    { replacements: { ids }, type: QueryTypes.SELECT },
+  );
+  for (const r of rows) {
+    const list = out.get(Number(r.messageId)) ?? [];
+    list.push({ emoji: r.emoji, userId: Number(r.userId), firstName: r.firstName, lastName: r.lastName });
+    out.set(Number(r.messageId), list);
+  }
+  return out;
+};
+
+/** The caller's participant row in a group, or null if not a member. */
+const groupMembership = async (roomPk: number, userId: number) =>
+  ChatParticipant.findOne({ where: { chatRoomId: roomPk, userId } });
+
+/**
+ * Makes sure a group keeps at least one admin: if none is left, the
+ * longest-standing member is promoted. Returns the promoted userId, if any.
+ */
+const ensureGroupHasAdmin = async (roomPk: number): Promise<number | null> => {
+  const admin = await ChatParticipant.findOne({ where: { chatRoomId: roomPk, role: "admin" } });
+  if (admin) return null;
+  const oldest = await ChatParticipant.findOne({
+    where: { chatRoomId: roomPk },
+    order: [["createdAt", "ASC"], ["id", "ASC"]],
+  });
+  if (!oldest) return null;
+  await oldest.update({ role: "admin" });
+  return Number(oldest.userId);
+};
+
 const uploadToS3 = async (
   base64Data: string,
   fileName: string,
@@ -531,15 +576,34 @@ export const initChatSocket = (io: Server) => {
           ? `${senderName}: ${message ?? "📎 Media message"}`
           : (message ?? "📎 Media message");
 
+        // @mentions (the app inserts "@First Last"). A mention reaches the
+        // member even if they muted the group, as on WhatsApp.
+        const mentioned = new Set<number>();
+        if (isGroupChat && typeof message === "string" && message.includes("@")) {
+          const members = await User.findAll({
+            where: { id: { [Op.in]: participants.map((p) => p.userId) } },
+            attributes: ["id", "firstName", "lastName"],
+          }) as any[];
+          const lower = message.toLowerCase();
+          for (const m of members) {
+            const full = `${m.firstName ?? ""} ${m.lastName ?? ""}`.trim().toLowerCase();
+            if (full && lower.includes(`@${full}`)) mentioned.add(Number(m.id));
+          }
+        }
+
         for (const participant of participants) {
           if (participant.userId === userId) continue; // skip sender
+          const isMentioned = mentioned.has(Number(participant.userId));
+          if (isGroupChat && (participant as any).isMuted && !isMentioned) continue;
 
           await sendNotification({
             receiverId: participant.userId,
             senderId: userId,
             type: "chat",
-            title: notifTitle,
-            body: notifBody,
+            title: isMentioned
+              ? `${senderName} mentioned you in ${room.groupName || "a group"}`
+              : notifTitle,
+            body: isMentioned ? (message ?? notifBody) : notifBody,
             data: {
               roomId,
               messageId: String(newMessage.id),
@@ -659,7 +723,10 @@ export const initChatSocket = (io: Server) => {
           ? `${sender.firstName ?? ""} ${sender.lastName ?? ""}`.trim()
           : "Someone";
 
+        // Voice notes from the apps are named "voice-note-<time>-<ms>.<ext>".
+        const isVoiceNote = /^voice-note-\d+-\d+\.[a-z0-9]+$/i.test(String(fileName ?? ""));
         const mediaLabel =
+          isVoiceNote              ? "🎤 Voice message" :
           mediaType === "image"    ? "📷 Image" :
           mediaType === "video"    ? "🎥 Video" :
           mediaType === "audio"    ? "🎵 Audio" :
@@ -674,6 +741,7 @@ export const initChatSocket = (io: Server) => {
 
         for (const participant of participants) {
           if (participant.userId === userId) continue;
+          if (isGroupChat && (participant as any).isMuted) continue; // muted group
           await sendNotification({
             receiverId: participant.userId,
             senderId: userId,
@@ -774,6 +842,23 @@ export const initChatSocket = (io: Server) => {
 
         await message.update({ status: "seen" });
 
+        // Group rooms: status is shared by every member, so also record how
+        // far THIS member has read. Never moves lastReadAt backwards.
+        await sequelize.query(
+          `UPDATE "chat_participants" cp
+              SET "lastReadAt" = GREATEST(COALESCE(cp."lastReadAt", 'epoch'::timestamptz), :readAt)
+             FROM "chat_rooms" r
+            WHERE cp."chatRoomId" = :roomPk AND cp."userId" = :userId
+              AND r.id = cp."chatRoomId" AND r."type" = 'group'`,
+          {
+            replacements: {
+              readAt: (message as any).createdAt,
+              roomPk: message.chatRoomId,
+              userId,
+            },
+          },
+        );
+
         io.to(msg.roomId).emit("seenMessage", {
           success: true,
           msg_id: msg.msg_id,
@@ -853,7 +938,7 @@ export const initChatSocket = (io: Server) => {
         }
         const chatRoom = await ChatRoom.findOne({
           where: { roomId: msg.roomId },
-          attributes: ["id"],
+          attributes: ["id", "type"],
         });
 
         // FIX: previously any authenticated socket could read any room's
@@ -867,6 +952,16 @@ export const initChatSocket = (io: Server) => {
           if (!isParticipant) {
             io.to(socket.id).emit("mychats", { success: false, error: "You are not a member of this room." });
             return;
+          }
+          // Opening a group (first page, no search) reads it up to now for
+          // this member only. Messages already "seen" by someone else never
+          // trigger seenMessage from this member, so this is what clears
+          // their badge.
+          if ((chatRoom as any).type === "group" && Number(page) === 1 && search === "") {
+            await ChatParticipant.update(
+              { lastReadAt: new Date() },
+              { where: { chatRoomId: chatRoom.id, userId } },
+            );
           }
         }
 
@@ -888,10 +983,15 @@ export const initChatSocket = (io: Server) => {
           ],
         });
 
+        const reactionsByMsg = await loadReactions(result.rows.map((m: any) => m.id));
         const messages = result.rows.map((msg: any) => {
           const plain = msg.get({ plain: true });
           const { repliedMessage, ...rest } = plain;
-          return { ...rest, replyToMessage: repliedMessage ?? null };
+          return {
+            ...rest,
+            replyToMessage: repliedMessage ?? null,
+            reactions: reactionsByMsg.get(Number(plain.id)) ?? [],
+          };
         });
 
         io.to(socket.id).emit("mychats", {
@@ -1034,7 +1134,7 @@ export const initChatSocket = (io: Server) => {
               raw: true,
             }) as Promise<any[]>,
             sequelize.query(
-              `SELECT DISTINCT ON ("chatRoomId") "chatRoomId", "message", "mediaType", "createdAt"
+              `SELECT DISTINCT ON ("chatRoomId") "chatRoomId", "message", "mediaType", "fileName", "senderId", "createdAt"
                  FROM "messages" WHERE "chatRoomId" IN (:roomPks)
                  ORDER BY "chatRoomId", "createdAt" DESC`,
               { replacements: { roomPks }, type: QueryTypes.SELECT }
@@ -1052,6 +1152,9 @@ export const initChatSocket = (io: Server) => {
             unreadCount: roomPk != null ? unreadByRoom.get(roomPk) ?? 0 : 0,
             lastMessage: latest ? latest.message ?? (latest.mediaType ? `📎 ${latest.mediaType}` : null) : null,
             lastMessageAt: latest ? latest.createdAt : null,
+            lastMessageSenderId: latest ? latest.senderId : null,
+            lastMessageMediaType: latest ? latest.mediaType : null,
+            lastMessageFileName: latest ? latest.fileName : null,
           };
         });
 
@@ -1117,6 +1220,7 @@ export const initChatSocket = (io: Server) => {
         await ChatParticipant.create({
           chatRoomId: dbRoomId,
           userId,
+          role: "admin", // the creator administers the group
         });
 
         const bulk = members.map((m: any) => ({
@@ -1247,17 +1351,31 @@ export const initChatSocket = (io: Server) => {
           return socket.emit("leaveGroup", { error: "You are not a member of this group." });
         }
 
+        // FIX: any member could remove anyone. Only group admins can, and
+        // nobody can remove the group's creator.
+        if ((isParticipant as any).role !== "admin") {
+          return socket.emit("leaveGroup", { error: "Only group admins can remove members." });
+        }
+        if (Number(memberIdToRemove) === userId) {
+          return socket.emit("leaveGroup", { error: "Use Exit group to leave the group." });
+        }
+        if (room.createdBy != null && Number(room.createdBy) === Number(memberIdToRemove)) {
+          return socket.emit("leaveGroup", { error: "The group creator can't be removed." });
+        }
+
         // Remove the member
         const removed = await ChatParticipant.destroy({
           where: { chatRoomId: room.id, userId: memberIdToRemove }
         });
 
         if (removed) {
-          io.to(roomId).emit("leaveGroup", {
+          // Emit before kicking so the removed member's sockets get it too.
+          io.to(roomId).to(`user_${memberIdToRemove}`).emit("leaveGroup", {
             roomId,
             removedMember: memberIdToRemove,
             removedBy: userId
           });
+          io.in(`user_${memberIdToRemove}`).socketsLeave(roomId);
         } else {
           socket.emit("leaveGroup", { error: "Member not found in group." });
         }
@@ -1290,6 +1408,12 @@ export const initChatSocket = (io: Server) => {
             roomId,
             leftMember: userId
           });
+
+          // The last admin left: hand the group to its longest-standing member.
+          const promoted = await ensureGroupHasAdmin(room.id);
+          if (promoted != null) {
+            io.to(roomId).emit("groupAdminChanged", { roomId, memberId: promoted, isAdmin: true, changedBy: null });
+          }
 
           socket.emit("leaveGroup", { roomId });
 
@@ -1334,7 +1458,19 @@ export const initChatSocket = (io: Server) => {
 
         socket.emit("getGroupDetails", {
           roomId,
-          participants: participants.map((p: any) => p.user)
+          groupName: room.groupName,
+          createdBy: room.createdBy,
+          createdAt: (room as any).createdAt,
+          myRole: (isParticipant as any).role ?? "member",
+          isPinned: !!(isParticipant as any).isPinned,
+          isMuted: !!(isParticipant as any).isMuted,
+          participants: participants
+            .filter((p: any) => p.user)
+            .map((p: any) => ({
+              ...(p.user.toJSON ? p.user.toJSON() : p.user),
+              groupRole: p.role ?? "member",
+              joinedAt: p.createdAt,
+            })),
         });
 
       } catch (error) {
@@ -1352,9 +1488,20 @@ export const initChatSocket = (io: Server) => {
         // 1. Find all ChatRoom IDs that the user is a participant of
         const userParticipations = await ChatParticipant.findAll({
           where: { userId },
-          attributes: ['chatRoomId']
+          attributes: ['chatRoomId', 'lastReadAt', 'createdAt', 'isPinned', 'isMuted', 'role']
         });
+        const myParticipation = new Map<number, any>(
+          userParticipations.map((p: any) => [p.chatRoomId, p]),
+        );
         const chatRoomIds = userParticipations.map(p => p.chatRoomId);
+        // Per-member read point: lastReadAt, or when they joined if they have
+        // never opened the group.
+        const readSince = new Map<number, Date>(
+          userParticipations.map((p: any) => [
+            p.chatRoomId,
+            p.lastReadAt ?? p.createdAt ?? new Date(0),
+          ]),
+        );
         if (chatRoomIds.length === 0) {
           return socket.emit("getMyGroups", {
             success: true,
@@ -1381,17 +1528,20 @@ export const initChatSocket = (io: Server) => {
         const groupsWithUnreadCounts = await Promise.all(
           result.rows.map(async (group: any) => {
             const [unreadCount, latest] = await Promise.all([
+              // Per member: messages from others since this member last read
+              // the group. messages.status can't be used — it's shared by all
+              // members, so one reader cleared everyone's badge.
               Message.count({
                 where: {
                   chatRoomId: group.id,
-                  status: "unseen",
-                  senderId: { [Op.ne]: userId } // Don't count my own messages
+                  senderId: { [Op.ne]: userId }, // Don't count my own messages
+                  createdAt: { [Op.gt]: readSince.get(group.id) ?? new Date(0) },
                 }
               }),
               Message.findOne({
                 where: { chatRoomId: group.id },
                 order: [["createdAt", "DESC"]],
-                attributes: ["message", "mediaType", "createdAt", "senderId"],
+                attributes: ["message", "mediaType", "fileName", "createdAt", "senderId"],
                 include: [{ model: User, attributes: ["firstName", "lastName"] }],
               }),
             ]);
@@ -1408,6 +1558,11 @@ export const initChatSocket = (io: Server) => {
               lastMessageAt: latest ? (latest as any).createdAt : null,
               lastMessageSenderId: latest ? latest.senderId : null,
               lastMessageSenderName,
+              lastMessageMediaType: latest ? latest.mediaType : null,
+              lastMessageFileName: latest ? latest.fileName : null,
+              isPinned: !!myParticipation.get(group.id)?.isPinned,
+              isMuted: !!myParticipation.get(group.id)?.isMuted,
+              myRole: myParticipation.get(group.id)?.role ?? "member",
             };
           })
         );
@@ -1419,6 +1574,8 @@ export const initChatSocket = (io: Server) => {
         // by real last-message time (falling back to updatedAt for groups
         // with no messages yet).
         groupsWithUnreadCounts.sort((a: any, b: any) => {
+          // Pinned groups first, then most recent activity.
+          if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
           const at = a.lastMessageAt ? new Date(a.lastMessageAt).getTime() : new Date(a.updatedAt).getTime();
           const bt = b.lastMessageAt ? new Date(b.lastMessageAt).getTime() : new Date(b.updatedAt).getTime();
           return bt - at;
@@ -1435,6 +1592,302 @@ export const initChatSocket = (io: Server) => {
       } catch (error) {
         console.error("Get my groups error:", error);
         socket.emit("getMyGroups", { error: "Unable to fetch group list." });
+      }
+    });
+
+    // --------------------------------------------------------
+    // 🟦 REACT TO A MESSAGE
+    // --------------------------------------------------------
+    // Payload: { messageId, emoji }. One reaction per member per message:
+    // the same emoji again removes it, a different one replaces it.
+    // Everyone in the room gets "messageReaction" with the full list.
+    socket.on("reactMessage", async ({ messageId, emoji }) => {
+      try {
+        const msg = await Message.findByPk(messageId, { attributes: ["id", "chatRoomId"] });
+        if (!msg) return socket.emit("errorMessage", { error: "Message not found." });
+        const member = await groupMembership(msg.chatRoomId, userId);
+        if (!member) return socket.emit("errorMessage", { error: "You are not a member of this chat." });
+
+        const clean = typeof emoji === "string" ? emoji.trim().slice(0, 32) : "";
+        const [existing]: any[] = await sequelize.query(
+          `SELECT "emoji" FROM "message_reactions" WHERE "messageId" = :mid AND "userId" = :uid`,
+          { replacements: { mid: msg.id, uid: userId }, type: QueryTypes.SELECT },
+        );
+
+        if (!clean || existing?.emoji === clean) {
+          await sequelize.query(
+            `DELETE FROM "message_reactions" WHERE "messageId" = :mid AND "userId" = :uid`,
+            { replacements: { mid: msg.id, uid: userId } },
+          );
+        } else {
+          await sequelize.query(
+            `INSERT INTO "message_reactions" ("messageId", "userId", "emoji", "createdAt", "updatedAt")
+             VALUES (:mid, :uid, :emoji, NOW(), NOW())
+             ON CONFLICT ("messageId", "userId")
+             DO UPDATE SET "emoji" = EXCLUDED."emoji", "updatedAt" = NOW()`,
+            { replacements: { mid: msg.id, uid: userId, emoji: clean } },
+          );
+        }
+
+        const room = await ChatRoom.findByPk(msg.chatRoomId, { attributes: ["roomId"] });
+        const participants = await ChatParticipant.findAll({
+          where: { chatRoomId: msg.chatRoomId },
+          attributes: ["userId"],
+        });
+        const reactions = (await loadReactions([msg.id])).get(Number(msg.id)) ?? [];
+        let target = io.to(participants.map((p) => `user_${p.userId}`));
+        if (room?.roomId) target = target.to(room.roomId);
+        target.emit("messageReaction", {
+          messageId: msg.id,
+          roomId: room?.roomId ?? null,
+          reactions,
+          reactedBy: userId,
+        });
+      } catch (error) {
+        console.error("React message error:", error);
+        socket.emit("errorMessage", { error: "Unable to react to message." });
+      }
+    });
+
+    // --------------------------------------------------------
+    // 🟦 EDIT MESSAGE
+    // --------------------------------------------------------
+    // Payload: { messageId, message }. Only the sender, only within
+    // EDIT_WINDOW_MS of sending (WhatsApp rule), and the text can't be
+    // emptied (a caption can be, the file stays). Everyone in the room
+    // gets "messageEdited".
+    socket.on("editMessage", async ({ messageId, message }) => {
+      try {
+        const EDIT_WINDOW_MS = 15 * 60 * 1000;
+        const msg = await Message.findByPk(messageId);
+        if (!msg || Number(msg.senderId) !== userId) {
+          return socket.emit("errorMessage", { error: "You can only edit your own messages." });
+        }
+        if (Date.now() - new Date((msg as any).createdAt).getTime() > EDIT_WINDOW_MS) {
+          return socket.emit("errorMessage", { error: "Messages can only be edited within 15 minutes of sending." });
+        }
+        const text = typeof message === "string" ? message.trim() : "";
+        if (!text && !msg.mediaUrl) {
+          return socket.emit("errorMessage", { error: "Message can't be empty." });
+        }
+        if (text.length > 10000) {
+          return socket.emit("errorMessage", { error: "Message is too long." });
+        }
+        if ((msg.message ?? "") === text) return; // nothing changed
+
+        const editedAt = new Date();
+        await msg.update({ message: text || null, editedAt });
+
+        const room = await ChatRoom.findByPk(msg.chatRoomId, { attributes: ["roomId"] });
+        const participants = await ChatParticipant.findAll({
+          where: { chatRoomId: msg.chatRoomId },
+          attributes: ["userId"],
+        });
+        let target = io.to(participants.map((p) => `user_${p.userId}`));
+        if (room?.roomId) target = target.to(room.roomId);
+        target.emit("messageEdited", {
+          messageId: msg.id,
+          roomId: room?.roomId ?? null,
+          message: text || null,
+          editedAt,
+        });
+      } catch (error) {
+        console.error("Edit message error:", error);
+        socket.emit("errorMessage", { error: "Unable to edit message." });
+      }
+    });
+
+    // --------------------------------------------------------
+    // 🟦 MESSAGE INFO (who has read a group message)
+    // --------------------------------------------------------
+    // Payload: { messageId }. Only the sender can ask. "Read" means the
+    // member's lastReadAt is at or after the message.
+    socket.on("getMessageInfo", async ({ messageId }) => {
+      try {
+        const msg = await Message.findByPk(messageId);
+        if (!msg || Number(msg.senderId) !== userId) {
+          return socket.emit("getMessageInfo", { messageId, error: "Message info is only available for your own messages." });
+        }
+        const rows: any[] = await sequelize.query(
+          `SELECT u.id, u."firstName", u."lastName", u.email, cp."lastReadAt"
+             FROM "chat_participants" cp
+             JOIN "users" u ON u.id = cp."userId"
+            WHERE cp."chatRoomId" = :roomPk AND cp."userId" <> :uid
+            ORDER BY u."firstName", u."lastName"`,
+          { replacements: { roomPk: msg.chatRoomId, uid: userId }, type: QueryTypes.SELECT },
+        );
+        const sentAt = new Date((msg as any).createdAt).getTime();
+        const readBy: any[] = [];
+        const notRead: any[] = [];
+        for (const r of rows) {
+          const person = { id: r.id, firstName: r.firstName, lastName: r.lastName, email: r.email };
+          const at = r.lastReadAt ? new Date(r.lastReadAt).getTime() : 0;
+          if (at >= sentAt) readBy.push({ ...person, readAt: r.lastReadAt });
+          else notRead.push(person);
+        }
+        socket.emit("getMessageInfo", { messageId: msg.id, sentAt: (msg as any).createdAt, readBy, notRead });
+      } catch (error) {
+        console.error("Message info error:", error);
+        socket.emit("getMessageInfo", { messageId, error: "Unable to load message info." });
+      }
+    });
+
+    // --------------------------------------------------------
+    // 🟦 CHAT USER PROFILE (tap a name in chat)
+    // --------------------------------------------------------
+    // Payload: { userId }. Work-contact details only — never personal
+    // records (Aadhaar, PAN, bank, addresses). Allowed for people the caller
+    // shares a chat with, or could start one with (same tenant and company,
+    // the same audience as UserList).
+    socket.on("getChatUserProfile", async ({ userId: targetRaw }) => {
+      const targetId = Number(targetRaw);
+      try {
+        if (!Number.isFinite(targetId)) {
+          return socket.emit("getChatUserProfile", { userId: targetRaw, error: "User not found." });
+        }
+        const target = await User.findByPk(targetId, {
+          attributes: [
+            "id", "firstName", "lastName", "email", "phone", "role", "profile",
+            "onlineSatus", "businessCode", "employeeCode", "tenantId", "departmentId", "status",
+          ],
+        }) as any;
+        if (!target || target.status === "delete") {
+          return socket.emit("getChatUserProfile", { userId: targetId, error: "User not found." });
+        }
+
+        const [shared]: any[] = await sequelize.query(
+          `SELECT 1 FROM "chat_participants" a
+             JOIN "chat_participants" b ON b."chatRoomId" = a."chatRoomId"
+            WHERE a."userId" = :me AND b."userId" = :them LIMIT 1`,
+          { replacements: { me: userId, them: targetId }, type: QueryTypes.SELECT },
+        );
+        let allowed = !!shared || targetId === userId;
+        if (!allowed) {
+          const me = await User.findByPk(userId, { attributes: ["tenantId"] }) as any;
+          const sameTenant = me?.tenantId != null && Number(me.tenantId) === Number(target.tenantId);
+          allowed = sameTenant &&
+            (await membersOutsideCompany([targetId], socket.data.user?.companyId)).length === 0;
+        }
+        if (!allowed) {
+          return socket.emit("getChatUserProfile", { userId: targetId, error: "You can't view this profile." });
+        }
+
+        const [extraRows, deptRows, commonGroups] = await Promise.all([
+          sequelize.query(
+            `SELECT "jobTitle", "officialEmail", "dateOfJoining", "countryCode"
+               FROM "employee_extra_details" WHERE "userId" = :id LIMIT 1`,
+            { replacements: { id: targetId }, type: QueryTypes.SELECT },
+          ) as Promise<any[]>,
+          target.departmentId
+            ? (sequelize.query(
+                `SELECT "deptName" FROM "departments" WHERE id = :id LIMIT 1`,
+                { replacements: { id: target.departmentId }, type: QueryTypes.SELECT },
+              ) as Promise<any[]>)
+            : Promise.resolve([] as any[]),
+          sequelize.query(
+            `SELECT r."roomId", r."groupName"
+               FROM "chat_rooms" r
+               JOIN "chat_participants" a ON a."chatRoomId" = r.id AND a."userId" = :me
+               JOIN "chat_participants" b ON b."chatRoomId" = r.id AND b."userId" = :them
+              WHERE r."type" = 'group'
+              ORDER BY r."groupName"`,
+            { replacements: { me: userId, them: targetId }, type: QueryTypes.SELECT },
+          ) as Promise<any[]>,
+        ]);
+        const extra = extraRows[0] ?? {};
+
+        socket.emit("getChatUserProfile", {
+          userId: targetId,
+          profile: {
+            id: target.id,
+            firstName: target.firstName,
+            lastName: target.lastName,
+            email: target.email,
+            phone: target.phone ?? null,
+            countryCode: extra.countryCode ?? null,
+            role: target.role,
+            photo: target.profile ?? null,
+            onlineStatus: target.onlineSatus ?? "offline",
+            employeeId: target.businessCode ?? target.employeeCode ?? null,
+            jobTitle: extra.jobTitle ?? null,
+            officialEmail: extra.officialEmail ?? null,
+            dateOfJoining: extra.dateOfJoining ?? null,
+            department: deptRows[0]?.deptName ?? null,
+          },
+          commonGroups,
+        });
+      } catch (error) {
+        console.error("Chat user profile error:", error);
+        socket.emit("getChatUserProfile", { userId: targetId, error: "Unable to load profile." });
+      }
+    });
+
+    // --------------------------------------------------------
+    // 🟦 MAKE / DISMISS GROUP ADMIN
+    // --------------------------------------------------------
+    // Payload: { roomId, memberId, isAdmin }. Admins only; the creator always
+    // stays admin.
+    socket.on("setGroupAdmin", async ({ roomId, memberId, isAdmin }) => {
+      try {
+        const room = await ChatRoom.findOne({ where: { roomId, type: "group" } });
+        if (!room) return socket.emit("setGroupAdmin", { error: "Group room not found." });
+        const me = await groupMembership(room.id, userId);
+        if (!me || (me as any).role !== "admin") {
+          return socket.emit("setGroupAdmin", { error: "Only group admins can change admins." });
+        }
+        if (!isAdmin && room.createdBy != null && Number(room.createdBy) === Number(memberId)) {
+          return socket.emit("setGroupAdmin", { error: "The group creator is always an admin." });
+        }
+        const target = await groupMembership(room.id, Number(memberId));
+        if (!target) return socket.emit("setGroupAdmin", { error: "Member not found in group." });
+
+        await target.update({ role: isAdmin ? "admin" : "member" });
+        await ensureGroupHasAdmin(room.id);
+
+        io.to(roomId).emit("groupAdminChanged", {
+          roomId,
+          memberId: Number(memberId),
+          isAdmin: !!isAdmin,
+          changedBy: userId,
+        });
+      } catch (error) {
+        console.error("Set group admin error:", error);
+        socket.emit("setGroupAdmin", { error: "Unable to change group admin." });
+      }
+    });
+
+    // --------------------------------------------------------
+    // 🟦 PIN / MUTE GROUP (per member)
+    // --------------------------------------------------------
+    socket.on("pinGroup", async ({ roomId, isPinned }) => {
+      try {
+        const room = await ChatRoom.findOne({ where: { roomId, type: "group" }, attributes: ["id"] });
+        if (!room) return socket.emit("errorMessage", { error: "Group room not found." });
+        const [count] = await ChatParticipant.update(
+          { isPinned: !!isPinned },
+          { where: { chatRoomId: room.id, userId } },
+        );
+        if (!count) return socket.emit("errorMessage", { error: "You are not a member of this group." });
+        io.to(`user_${userId}`).emit("groupPinned", { roomId, isPinned: !!isPinned, success: true });
+      } catch (error) {
+        console.error("Pin group error:", error);
+        socket.emit("errorMessage", { error: "Unable to pin group." });
+      }
+    });
+
+    socket.on("muteGroup", async ({ roomId, isMuted }) => {
+      try {
+        const room = await ChatRoom.findOne({ where: { roomId, type: "group" }, attributes: ["id"] });
+        if (!room) return socket.emit("errorMessage", { error: "Group room not found." });
+        const [count] = await ChatParticipant.update(
+          { isMuted: !!isMuted },
+          { where: { chatRoomId: room.id, userId } },
+        );
+        if (!count) return socket.emit("errorMessage", { error: "You are not a member of this group." });
+        io.to(`user_${userId}`).emit("groupMuted", { roomId, isMuted: !!isMuted });
+      } catch (error) {
+        console.error("Mute group error:", error);
+        socket.emit("errorMessage", { error: "Unable to mute group." });
       }
     });
 

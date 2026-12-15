@@ -10,6 +10,8 @@ export class Message extends Model {
   public fileName!: string | null;
   public replyTo!: number | null;
   public status!: "seen" |"unseen"
+  // When the sender last edited the text; null if never edited.
+  public editedAt!: Date | null;
  
 
   static initModel(sequelize: Sequelize) {
@@ -51,6 +53,10 @@ export class Message extends Model {
          status: {
           type: DataTypes.ENUM("seen", "unseen"),
           defaultValue:"unseen",
+        },
+        editedAt: {
+          type: DataTypes.DATE,
+          allowNull: true,
         },
       },
       {
