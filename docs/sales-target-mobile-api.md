@@ -290,6 +290,18 @@ The totals add up **employee targets of one period type** (a month → monthly t
 
 ---
 
+### Leaderboard, one page at a time
+
+The dashboard response still has the full `leaderboard`. For a long list, page it from the server instead (same filters as `/dashboard`):
+
+```bash
+curl "$BASE/api/sales-targets/leaderboard?period=2026-12&page=1&limit=10&search=neha" -H "Authorization: Bearer $TOKEN"
+# → { "items": [ { "rank", "targetId", "employee", "ordersClosed", "revenue", "targetAmount", "targetOrderCount", "progressPercent", "status", "statusLabel" } ],
+#     "pagination": { "page", "limit", "total", "totalPages", "hasPrev", "hasNext" }, "totalPeople": 12 }
+```
+
+Ranks are worked out over everyone before the search and the page, so a searched person keeps their real rank. `limit` ≤ 100, default 10. `totalPeople` is the count before the search.
+
 ## 9. Team performance (manager): filters and export
 
 The My Team screen's filters come from one call (admin: whole company; manager: own team; employee: 403):
