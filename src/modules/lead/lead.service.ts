@@ -10,6 +10,7 @@ import { sendNotification, emitToUser } from "../../config/notificationService";
 import { NotificationType } from "../../app/model/Notification";
 import { generateQuotationNumber } from "../../app/controller/admin";
 import { isLeadsEnabled, leadsEnabledOrFalse } from "./lead.access";
+import { userHasPermission } from "../../config/checkPermission";
 import { Lead, LeadHistory, LeadProduct, LeadStatus, OPEN_STATUSES, MANUAL_STATUSES, LeadEvent } from "./lead.models";
 import {
   ListFilters, ProductLine, SOURCE_LABELS, STATUS_LABELS,
@@ -28,8 +29,9 @@ import {
 //                           Leads switched on for them (users."leadsEnabled") —
 //                           otherwise every Leads API answers 403. Their leads
 //                           stay in place and remain visible to admin/manager.
-// Seeing a lead = being allowed to edit it and change its status. Moving a
-// lead is admin/manager only. Won is set by hand, or by creating a sale order
+// On top of that the caller needs the matching permission (lead:view / create /
+// update / move / export — checked in lead.routes.ts). Moving a lead is
+// admin/manager only, whatever their permissions. Won is set by hand, or by creating a sale order
 // from the lead (createSalesOrderFromLead) in the same transaction as the
 // order. Once a lead has its sale order it is closed.
 // ============================================================
@@ -76,14 +78,19 @@ export const assertLeadsAccess = async (caller: Caller) => {
 /** What the app needs to decide whether to show the Leads menu. */
 export const getMyAccess = async (caller: Caller) => {
   const roleOk = isAdmin(caller) || isManager(caller) || isEmployee(caller);
-  const enabled = isEmployee(caller) ? await leadsEnabledOrFalse(caller.userId) : roleOk;
+  const [canView, canCreate, canEdit, canMove, canExport] = await Promise.all(
+    ["view", "create", "update", "move", "export"].map((a) => userHasPermission(caller.userId, caller.role, "lead", a))
+  );
+  const enabled = isEmployee(caller) ? await leadsEnabledOrFalse(caller.userId) : roleOk && canView;
   return {
     enabled: roleOk && enabled,
     leadsEnabled: isEmployee(caller) ? enabled : null,
     role: caller.role,
     canViewTeam: isAdmin(caller) || isManager(caller),
-    canMove: isAdmin(caller) || isManager(caller),
-    canExport: isAdmin(caller) || isManager(caller),
+    canCreate: enabled && canCreate,
+    canEdit: enabled && canEdit,
+    canMove: enabled && canMove && (isAdmin(caller) || isManager(caller)),
+    canExport: enabled && canExport && (isAdmin(caller) || isManager(caller)),
     statuses: MANUAL_STATUSES,
     sources: Object.entries(SOURCE_LABELS).map(([value, label]) => ({ value, label })),
   };
@@ -471,14 +478,18 @@ const findVisibleLead = async (caller: Caller, leadId: number, transaction?: Tra
   return lead;
 };
 
-const permissionsFor = (caller: Caller, lead: { status: string; salesOrderId: number | null }) => {
+const permissionsFor = async (caller: Caller, lead: { status: string; salesOrderId: number | null }) => {
   const closed = !!lead.salesOrderId;
+  const [mayUpdate, mayMove] = await Promise.all(
+    ["update", "move"].map((a) => userHasPermission(caller.userId, caller.role, "lead", a))
+  );
+  const editable = !closed && mayUpdate;
   return {
-    canEdit: !closed,
-    canChangeStatus: !closed,
-    canMove: !closed && (isAdmin(caller) || isManager(caller)),
-    canCreateSalesOrder: !closed,
-    allowedStatuses: closed ? [] : MANUAL_STATUSES.filter((s) => s !== lead.status),
+    canEdit: editable,
+    canChangeStatus: editable,
+    canMove: !closed && mayMove && (isAdmin(caller) || isManager(caller)),
+    canCreateSalesOrder: editable,
+    allowedStatuses: !editable ? [] : MANUAL_STATUSES.filter((s) => s !== lead.status),
   };
 };
 
@@ -565,7 +576,7 @@ export const getLeadDetails = async (caller: Caller, leadId: number) => {
       changedBy: h.changedBy ? { id: Number(h.changedBy), name: fullName(h) } : null,
       meta: h.meta ?? null,
     })),
-    permissions: permissionsFor(caller, lead),
+    permissions: await permissionsFor(caller, lead),
   };
 };
 

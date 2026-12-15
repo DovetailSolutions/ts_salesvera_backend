@@ -24,6 +24,7 @@ const ADMIN_TEMPLATE: ModuleAction[] = [
   ["notification", "view"], ["notification", "mark_read"], ["notification", "delete"],
   ["profile", "view"],
   ["announcement", "create"], ["announcement", "view"], ["announcement", "cancel"],
+  ["lead", "view"], ["lead", "create"], ["lead", "update"], ["lead", "move"], ["lead", "export"],
 ];
 
 export const PERMISSION_TEMPLATES: Record<string, ModuleAction[]> = {
@@ -46,6 +47,7 @@ export const PERMISSION_TEMPLATES: Record<string, ModuleAction[]> = {
     ["notification", "view"], ["notification", "mark_read"],
     ["profile", "view"],
     ["announcement", "create"], ["announcement", "view"], ["announcement", "cancel"],
+    ["lead", "view"], ["lead", "create"], ["lead", "update"], ["lead", "move"], ["lead", "export"],
   ],
 
   employee: [
@@ -61,5 +63,7 @@ export const PERMISSION_TEMPLATES: Record<string, ModuleAction[]> = {
     ["notification", "view"], ["notification", "mark_read"],
     ["profile", "view"],
     ["announcement", "view"],
+    // Only takes effect once an admin turns Leads on for them (Leads Access).
+    ["lead", "view"], ["lead", "create"], ["lead", "update"],
   ],
 };

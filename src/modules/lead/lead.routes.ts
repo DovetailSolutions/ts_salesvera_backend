@@ -32,6 +32,8 @@ import * as LeadService from "./lead.service";
 //
 // Every Leads API (except /leads/access and the admin module switches) first
 // passes requireLeadsAccess: an employee without Leads enabled gets 403.
+// Then the caller's own permission is checked: lead:view / create / update /
+// move / export (Roles & Permissions).
 // ============================================================
 const router = Router();
 
@@ -72,7 +74,8 @@ const requireLeadsAccess = async (req: Request, res: Response, next: NextFunctio
   }
 };
 
-const gate = [tokenCheck, requireLeadsAccess];
+const gate = (action: "view" | "create" | "update" | "move" | "export") =>
+  [tokenCheck, requireLeadsAccess, checkPermission("lead", action)];
 const salesDevice = requireTrustedDevice("access sale orders and invoices");
 
 // ── Access & module switches ─────────────────────────────────────────────
@@ -96,17 +99,17 @@ router.patch("/employees/:id/modules", tokenCheck, handle(async (req, res) => {
 }));
 
 // ── Lookups ──────────────────────────────────────────────────────────────
-router.get("/leads/options/owners", ...gate, handle(async (req, res) => send(res, 200, "Eligible owners", await LeadService.getEligibleOwners(callerOf(req)))));
-router.get("/leads/options/customers", ...gate, handle(async (req, res) => send(res, 200, "Customers", await LeadService.searchCustomers(callerOf(req), req.query))));
-router.get("/leads/options/products", ...gate, handle(async (req, res) => send(res, 200, "Products", await LeadService.searchProducts(callerOf(req), req.query))));
+router.get("/leads/options/owners", ...gate("view"), handle(async (req, res) => send(res, 200, "Eligible owners", await LeadService.getEligibleOwners(callerOf(req)))));
+router.get("/leads/options/customers", ...gate("view"), handle(async (req, res) => send(res, 200, "Customers", await LeadService.searchCustomers(callerOf(req), req.query))));
+router.get("/leads/options/products", ...gate("view"), handle(async (req, res) => send(res, 200, "Products", await LeadService.searchProducts(callerOf(req), req.query))));
 
 // ── Lists, dashboard, export ─────────────────────────────────────────────
-router.get("/leads/mine", ...gate, handle(async (req, res) => send(res, 200, "My leads", await LeadService.listLeads(callerOf(req), req.query, true))));
+router.get("/leads/mine", ...gate("view"), handle(async (req, res) => send(res, 200, "My leads", await LeadService.listLeads(callerOf(req), req.query, true))));
 
-router.get("/leads/dashboard", ...gate, handle(async (req, res) =>
+router.get("/leads/dashboard", ...gate("view"), handle(async (req, res) =>
   send(res, 200, "Lead dashboard", await LeadService.getDashboard(callerOf(req), req.query, String(req.query.scope ?? "") === "mine"))));
 
-router.get("/leads/export", ...gate, handle(async (req, res) => {
+router.get("/leads/export", ...gate("export"), handle(async (req, res) => {
   const { buffer, fileName } = await LeadService.exportLeads(callerOf(req), req.query);
   res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
   res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
@@ -114,30 +117,30 @@ router.get("/leads/export", ...gate, handle(async (req, res) => {
   res.status(200).send(buffer);
 }));
 
-router.get("/leads", ...gate, handle(async (req, res) => send(res, 200, "Leads", await LeadService.listLeads(callerOf(req), req.query))));
+router.get("/leads", ...gate("view"), handle(async (req, res) => send(res, 200, "Leads", await LeadService.listLeads(callerOf(req), req.query))));
 
-router.post("/leads", ...gate, handle(async (req, res) => {
+router.post("/leads", ...gate("create"), handle(async (req, res) => {
   const r = await LeadService.createLead(callerOf(req), req.body);
   send(res, r.created ? 201 : 200, r.created ? "Lead created" : "Lead already created", r.lead);
 }));
 
 // ── One lead ─────────────────────────────────────────────────────────────
-router.get("/leads/:id", ...gate, handle(async (req, res) => send(res, 200, "Lead details", await LeadService.getLeadDetails(callerOf(req), Number(req.params.id)))));
+router.get("/leads/:id", ...gate("view"), handle(async (req, res) => send(res, 200, "Lead details", await LeadService.getLeadDetails(callerOf(req), Number(req.params.id)))));
 
-router.patch("/leads/:id", ...gate, handle(async (req, res) =>
+router.patch("/leads/:id", ...gate("update"), handle(async (req, res) =>
   send(res, 200, "Lead updated", await LeadService.updateLead(callerOf(req), Number(req.params.id), req.body ?? {}))));
 
-router.post("/leads/:id/status", ...gate, handle(async (req, res) =>
+router.post("/leads/:id/status", ...gate("update"), handle(async (req, res) =>
   send(res, 200, "Lead status updated", await LeadService.changeStatus(callerOf(req), Number(req.params.id), req.body ?? {}))));
 
-router.post("/leads/:id/move", ...gate, handle(async (req, res) =>
+router.post("/leads/:id/move", ...gate("move"), handle(async (req, res) =>
   send(res, 200, "Lead moved", await LeadService.moveLead(callerOf(req), Number(req.params.id), req.body ?? {}))));
 
-router.get("/leads/:id/sales-order/prefill", ...gate, handle(async (req, res) =>
+router.get("/leads/:id/sales-order/prefill", ...gate("update"), handle(async (req, res) =>
   send(res, 200, "Sales order pre-fill", await LeadService.getSalesOrderPrefill(callerOf(req), Number(req.params.id)))));
 
 // Same gates as creating any sale order: quotation:create and, in the app, a trusted device.
-router.post("/leads/:id/sales-order", ...gate, checkPermission("quotation", "create"), salesDevice, handle(async (req, res) => {
+router.post("/leads/:id/sales-order", ...gate("update"), checkPermission("quotation", "create"), salesDevice, handle(async (req, res) => {
   const r = await LeadService.createSalesOrderFromLead(callerOf(req), Number(req.params.id), req.body ?? {});
   send(res, 201, "Sales order created — lead marked Won", r);
 }));
