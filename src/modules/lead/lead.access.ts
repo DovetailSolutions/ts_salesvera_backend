@@ -1,5 +1,6 @@
 import { QueryTypes, Transaction } from "sequelize";
 import { sequelize } from "../../config/dbConnection";
+import { userHasPermission } from "../../config/checkPermission";
 
 // ============================================================
 // users."leadsEnabled" (migration 0063) — read with raw SQL, never through
@@ -21,10 +22,13 @@ export const leadsEnabledMap = async (userIds: number[], transaction?: Transacti
 export const isLeadsEnabled = async (userId: number): Promise<boolean> =>
   (await leadsEnabledMap([userId])).get(Number(userId)) === true;
 
-/** For profile responses — false (never throws) when the column isn't there yet. */
+/**
+ * Should this employee see Leads? Switched on for them AND they hold lead:view.
+ * For profile responses — false (never throws) when the column isn't there yet.
+ */
 export const leadsEnabledOrFalse = async (userId: number): Promise<boolean> => {
   try {
-    return await isLeadsEnabled(userId);
+    return (await isLeadsEnabled(userId)) && (await userHasPermission(userId, "employee", "lead", "view"));
   } catch {
     return false;
   }

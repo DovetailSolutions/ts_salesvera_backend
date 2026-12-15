@@ -150,6 +150,15 @@ export const PERMISSION_SEEDS = [
   // were backfilled by migration 0053. Also requires the tenant's Tally
   // add-on for the sync endpoints (plan gate). ─────
   { module: "tally", action: "connect", description: "Connect Tally (save the Tally company GUID) and sync data from Tally" },
+
+  // ── Leads (Basic CRM, modules/lead) — existing users were backfilled by
+  // migration 0065. An employee also needs the Leads Access switch
+  // (users."leadsEnabled"); move / export stay admin + manager only. ─────
+  { module: "lead", action: "view",   description: "View leads and the lead dashboard" },
+  { module: "lead", action: "create", description: "Add new leads" },
+  { module: "lead", action: "update", description: "Edit leads, change their status and create a sales order from a lead" },
+  { module: "lead", action: "move",   description: "Move a lead to another owner (admin and manager only)" },
+  { module: "lead", action: "export", description: "Export leads to Excel (admin and manager only)" },
 ];
 
 export const seedPermissions = async (): Promise<void> => {
