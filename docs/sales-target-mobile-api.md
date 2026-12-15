@@ -248,7 +248,7 @@ curl "$BASE/api/sales-targets?period=2026-12&status=at_risk,overdue&page=1&limit
 | `search` | target name, employee name, email or employee ID |
 | `page`, `limit` | paging (limit ≤ 200, default 20) |
 
-Response: `{ "items": [Target…], "pagination": {…}, "definition": "…" }`.
+Response: `{ "items": [Target…], "pagination": { "page": 1, "limit": 20, "total": 154, "totalPages": 8, "hasPrev": false, "hasNext": true }, "definition": "…" }`. Newest period first. For infinite scroll, load `page + 1` while `hasNext` is true. A page past the end returns `items: []`.
 
 ---
 
