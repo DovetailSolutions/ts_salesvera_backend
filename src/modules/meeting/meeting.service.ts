@@ -4,6 +4,7 @@ import { getAllChildUserIds, getCompanyScopedChildUserIds, getCompanyScopedOrgWi
 import { getISTDateString, parseISTTime, formatISTTime } from "../shared/dateUtils";
 import * as MeetingRepo from "./meeting.repository";
 import { Meeting } from "../../config/dbConnection";
+import { notifyMeetingScheduled } from "./meetingNotification";
 
 // ============================================================
 // Meeting service — new capabilities layered on top of the existing,
@@ -132,7 +133,7 @@ export const scheduleMeeting = async (
     meetingUser.id as number
   );
 
-  return MeetingRepo.createMeetingForEmployee({
+  const created = await MeetingRepo.createMeetingForEmployee({
     userId: Number(targetUserId),
     meetingUserId: Number(meetingUserId),
     companyId: (company as any).id,
@@ -141,6 +142,18 @@ export const scheduleMeeting = async (
     subCategoryId: subCategoryId ?? null,
     scheduledTime: parsedTime,
   });
+
+  // Let the employee know (in-app + push). Not awaited: never delays or
+  // fails the scheduling response.
+  void notifyMeetingScheduled({
+    meetingId: (created as any).id,
+    employeeId: Number(targetUserId),
+    schedulerId: loggedInId,
+    meetingUserId: Number(meetingUserId),
+    scheduledTime: parsedTime,
+  });
+
+  return created;
 };
 
 export const rescheduleMeeting = async (
@@ -171,6 +184,16 @@ export const rescheduleMeeting = async (
   }
 
   await MeetingRepo.updateMeetingSchedule(meetingId, parsedTime);
+
+  void notifyMeetingScheduled({
+    meetingId: Number(meetingId),
+    employeeId: Number((meeting as any).userId),
+    schedulerId: loggedInId,
+    meetingUserId: (meeting as any).meetingUserId,
+    scheduledTime: parsedTime,
+    rescheduled: true,
+  });
+
   return MeetingRepo.findMeetingById(meetingId);
 };
 

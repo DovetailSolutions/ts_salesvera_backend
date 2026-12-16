@@ -72,6 +72,7 @@ const getCompanyOrgUserIds = async (userData: JwtPayload): Promise<number[]> => 
   return Array.from(new Set([callerId, ...ids]));
 };
 import { getISTDateString, formatISTTime } from "../../modules/shared/dateUtils";
+import { notifyMeetingScheduled } from "../../modules/meeting/meetingNotification";
 import { getJobPersonalDetails } from "../../modules/shared/jobPersonalDetails";
 import { leadsEnabledOrFalse } from "../../modules/lead/lead.access";
 import { buildCelebrations } from "../../modules/birthday/celebrationInfo";
@@ -1110,6 +1111,18 @@ export const CreateMeeting = async (
       await MeetingImage.bulkCreate(images, { transaction });
     }
     await transaction.commit();
+
+    // Self-scheduled meeting: remind the employee (in-app + push). Only after
+    // commit, and not awaited, so it never affects the response.
+    if (status === "scheduled" && validScheduledTime) {
+      void notifyMeetingScheduled({
+        meetingId: meeting.id,
+        employeeId: Number(finalUserId),
+        schedulerId: Number(finalUserId),
+        meetingUserId: meetingContactUser?.id,
+        scheduledTime: validScheduledTime,
+      });
+    }
 
     createSuccess(res, "Meeting successfully created", meeting);
   } catch (error) {

@@ -61,6 +61,7 @@ import { userHasPermission } from "../../config/checkPermission";
 import { getCompanyScopedChildUserIds, getCompanyScopedChildUserIdsFast, collectUserCompanyIds } from "../../modules/shared/userHierarchy";
 import { resolveDefaultBranchAndShift, hasCompanyAccess } from "../../modules/shared/companyAccess";
 import { getISTDateString, parseISTTime } from "../../modules/shared/dateUtils";
+import { notifyMeetingScheduled } from "../../modules/meeting/meetingNotification";
 import { canAccessOwnedRecord } from "../../modules/shared/recordAccess";
 import { allocateProformaInvoiceNumber } from "../../modules/shared/proformaInvoiceNumber";
 import * as SubscriptionLimit from "../../modules/subscription/subscriptionLimit.service";
@@ -3371,7 +3372,7 @@ export const assignMeeting = async (req: Request, res: Response): Promise<void> 
 
 
     // Create new meeting entry (assign to employee)
-    await Meeting.create({
+    const assigned = await Meeting.create({
       userId,
       meetingUserId: meeting.meetingUserId,
       companyId: meeting.companyId,
@@ -3380,6 +3381,16 @@ export const assignMeeting = async (req: Request, res: Response): Promise<void> 
       scheduledTime,
       status: "scheduled",
     });
+
+    // Let the employee know (in-app + push). Not awaited.
+    void notifyMeetingScheduled({
+      meetingId: assigned.id,
+      employeeId: Number(userId),
+      schedulerId: Number(loggedInId),
+      meetingUserId: meeting.meetingUserId,
+      scheduledTime,
+    });
+
     createSuccess(res, "Meeting scheduled successfully");
   } catch (error) {
     const errorMessage =
