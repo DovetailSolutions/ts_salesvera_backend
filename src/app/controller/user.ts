@@ -4545,8 +4545,20 @@ export const UpdateDeviceToken = async (req: Request, res: Response): Promise<vo
     const existing = await Device.findOne({
       where: { [Op.or]: [{ deviceToken }, ...(deviceId ? [{ deviceId }] : [])] },
     });
-    if (existing) await existing.update(fields);
-    else await Device.create(fields);
+    const row = existing ? await existing.update(fields) : await Device.create(fields);
+
+    // Older rows for this same phone (same token, or same deviceId with an
+    // old token) stay active otherwise, and each one gets its own copy of
+    // every push — the "chat notification arrives twice" bug.
+    await Device.update(
+      { isActive: false },
+      {
+        where: {
+          id: { [Op.ne]: (row as any).id },
+          [Op.or]: [{ deviceToken }, ...(deviceId ? [{ deviceId }] : [])],
+        },
+      }
+    );
 
     createSuccess(res, "Device token updated");
   } catch (error) {

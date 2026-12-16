@@ -164,7 +164,9 @@ export const sendNotificationWithResult = async (payload: NotificationPayload): 
       });
 
       if (devices.length > 0) {
-        const tokens = devices.map(d => d.deviceToken).filter(t => !!t);
+        // Unique tokens: the same phone can have several device rows (reinstall,
+        // new deviceId) and would otherwise get every push more than once.
+        const tokens = [...new Set(devices.map(d => d.deviceToken).filter(t => !!t))];
         if (tokens.length > 0) {
           const firebaseData: Record<string, string> = {};
           Object.entries(data).forEach(([key, value]) => {
