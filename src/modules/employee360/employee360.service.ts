@@ -167,6 +167,10 @@ export const getEmployee360 = async (caller: Caller, userIdInput: unknown, fromI
       const perDay = [...days.entries()].map(([date, list]) => ({ date, status: dayStatus(list), list }));
       const presentDays = perDay.filter((d) => d.status === "present");
       const hours = rows.reduce((s, r) => s + num(r.working_hours), 0);
+      // FIX: the average divided ALL hours by "present" days only, so hours of
+      // days the policy marked absent (e.g. short or late days) inflated it
+      // (21.5 h/day). Average over the days actually worked (a check-in or hours).
+      const workedDays = perDay.filter((d) => d.list.some((r) => r.punch_in || num(r.working_hours) > 0)).length;
       return {
         summary: {
           daysInRange: range.days,
@@ -177,7 +181,8 @@ export const getEmployee360 = async (caller: Caller, userIdInput: unknown, fromI
           lateDays: perDay.filter((d) => d.list.some((r) => r.late)).length,
           earlyDepartures: perDay.filter((d) => d.list.some((r) => r.earlyDeparture)).length,
           totalWorkingHours: round(hours),
-          avgWorkingHours: presentDays.length ? round(hours / presentDays.length) : 0,
+          workedDays,
+          avgWorkingHours: workedDays ? round(hours / workedDays) : 0,
           travelKm: round(rows.reduce((s, r) => s + num(r.totalTravelDistanceKm), 0)),
         },
         records: rows.slice(0, LIST_LIMIT).map((r) => ({

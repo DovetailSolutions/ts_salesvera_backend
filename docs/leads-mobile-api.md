@@ -282,6 +282,8 @@ curl "$BASE/api/leads/dashboard?from=2026-12-01&to=2026-12-14" -H "Authorization
 - A manager's covers their own plus their team's.
 - Managers can add `?scope=mine` to see only their own.
 
+**Paging (optional):** add `perfPage=N` to get `employeePerformance` 10 rows at a time, plus `employeePerformancePagination` = `{ page, limit, total, totalPages, hasPrev, hasNext }`. Without `perfPage` the full list comes back as before.
+
 ```json
 {
   "today": "2026-12-14",

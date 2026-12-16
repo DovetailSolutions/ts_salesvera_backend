@@ -2,7 +2,9 @@ import { QueryTypes, Transaction } from "sequelize";
 import ExcelJS from "exceljs";
 import { sequelize, Quotations, Company, CompanyAdmin } from "../../config/dbConnection";
 import { ServiceError } from "../shared/serviceError";
-import { getCompanyScopedChildUserIds } from "../shared/userHierarchy";
+// Batched (level-by-level) team walk: same people as getCompanyScopedChildUserIds,
+// far fewer DB round trips (it took ~4.6 s per call for the demo admin).
+import { getCompanyScopedChildUserIdsFast as getCompanyScopedChildUserIds } from "../shared/userHierarchy";
 import { resolveCompanyEmployeeIds } from "../shared/companyAccess";
 import { resolveCompanyClientScope } from "../client/client.service";
 import * as InventoryService from "../inventory/inventory.service";
@@ -749,14 +751,25 @@ export const moveLead = async (caller: Caller, leadId: number, body: any) => {
 
 // ── Dashboard ────────────────────────────────────────────────────────────
 
+const PERF_PAGE_SIZE = 10;
+const pageOf = (page: number, limit: number, total: number) => {
+  const totalPages = Math.ceil(total / limit);
+  return { page, limit, total, totalPages, hasPrev: page > 1, hasNext: page < totalPages };
+};
+
 export const getDashboard = async (caller: Caller, query: any, mineOnly = false) => {
   const scope = await scopeOf(caller);
   if (mineOnly) scope.ownerIds = [caller.userId];
   const filters = parseListFilters({ ...query, status: undefined, search: undefined, followUp: undefined, page: 1, limit: 1 });
   const today = todayIST();
   const { where, replacements } = buildWhere(scope, filters, today);
+  // Employee performance is paged only when the caller asks (?perfPage=N, 10
+  // rows a page); without it the full list is returned as before (mobile).
+  const perfPaged = query?.perfPage !== undefined && query?.perfPage !== "";
+  const perfPage = Math.max(1, Math.floor(Number(query?.perfPage)) || 1);
+  const showPerf = !(isEmployee(caller) || mineOnly);
 
-  const [statusRows, [totals], perfRows]: [any[], any[], any[]] = await Promise.all([
+  const [statusRows, [totals], perfRows, perfCount]: [any[], any[], any[], any[]] = await Promise.all([
     sequelize.query(`SELECT l."status", COUNT(*)::int AS "count" FROM "leads" l WHERE ${where} GROUP BY l."status"`, {
       replacements, type: QueryTypes.SELECT,
     }),
@@ -770,7 +783,7 @@ export const getDashboard = async (caller: Caller, query: any, mineOnly = false)
        WHERE ${where}`,
       { replacements, type: QueryTypes.SELECT }
     ),
-    isEmployee(caller) || mineOnly
+    !showPerf
       ? Promise.resolve([])
       : sequelize.query(
           `SELECT l."ownerId", u."firstName", u."lastName", u."email", u."role",
@@ -782,9 +795,13 @@ export const getDashboard = async (caller: Caller, query: any, mineOnly = false)
              FROM "leads" l JOIN "users" u ON u."id" = l."ownerId" LEFT JOIN "quotations" q ON q."id" = l."salesOrderId"
             WHERE ${where}
             GROUP BY l."ownerId", u."firstName", u."lastName", u."email", u."role"
-            ORDER BY "won" DESC, "total" DESC, l."ownerId" ASC`,
-          { replacements, type: QueryTypes.SELECT }
+            ORDER BY "won" DESC, "total" DESC, l."ownerId" ASC
+            ${perfPaged ? "LIMIT :perfLimit OFFSET :perfOffset" : ""}`,
+          { replacements: { ...replacements, perfLimit: PERF_PAGE_SIZE, perfOffset: (perfPage - 1) * PERF_PAGE_SIZE }, type: QueryTypes.SELECT }
         ),
+    showPerf && perfPaged
+      ? sequelize.query(`SELECT COUNT(DISTINCT l."ownerId")::int AS "total" FROM "leads" l JOIN "users" u ON u."id" = l."ownerId" WHERE ${where}`, { replacements, type: QueryTypes.SELECT })
+      : Promise.resolve([]),
   ]);
 
   const counts: Record<LeadStatus, number> = { new: 0, contacted: 0, interested: 0, won: 0, lost: 0 };
@@ -811,6 +828,7 @@ export const getDashboard = async (caller: Caller, query: any, mineOnly = false)
       conversionRate: conversionRate(Number(r.won), Number(r.total)),
       orderValue: Math.round((Number(r.orderValue) || 0) * 100) / 100,
     })),
+    ...(perfPaged ? { employeePerformancePagination: pageOf(perfPage, PERF_PAGE_SIZE, showPerf ? Number(perfCount[0]?.total) || 0 : 0) } : {}),
   };
 };
 
