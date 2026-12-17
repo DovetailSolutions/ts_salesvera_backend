@@ -142,7 +142,9 @@ router.post('/updatequotation/:id',tokenCheck, checkPermission("quotation", "upd
 
 
 router.get("/get-client",tokenCheck,AdminController.getClient);
-router.get("/my-clients", tokenCheck, authorizeRoles("manager"), AdminController.getMyClients);
+// Own clients (MeetingUser.userId = caller): manager, and employee on the web
+// "My Clients" page (same list the app shows at GET /api/my-clients).
+router.get("/my-clients", tokenCheck, authorizeRoles("manager", "employee"), AdminController.getMyClients);
 router.get("/get-client-details/:id", tokenCheck, AdminController.getClientDetails);
 router.get("/client-details/:id", tokenCheck, AdminController.getClientDetails);
 router.post("/update-client/:id",tokenCheck,AdminController.updateClient);
