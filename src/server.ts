@@ -13,7 +13,7 @@ import path from "path";
 import http from "http";
 
 import { connectDB, sequelize } from "./config/dbConnection";
-import { ensureLeaveTypeSchema, ensureEmployeeCode, ensureNotificationPreferences, ensureChatRoomOwnership, ensureBranchVisibilityToggle, ensureCompanyBrandingColumns, ensureTallyMastersSchema, ensureEmployeeExtraDetailsSchema, ensureEmployeeBankAccountsSchema } from "./config/schemaExtensions";
+import { ensureLeaveTypeSchema, ensureEmployeeCode, ensureNotificationPreferences, ensureChatRoomOwnership, ensureBranchVisibilityToggle, ensureCompanyBrandingColumns, ensureTallyMastersSchema, ensureEmployeeExtraDetailsSchema, ensureEmployeeBankAccountsSchema, ensureDocumentsSchema } from "./config/schemaExtensions";
 import adminRouter from "./app/router/admin";
 import UserRouter from "./app/router/user";
 import permissionRouter from "./app/router/permission";
@@ -68,6 +68,7 @@ import mySalesRoutes from "./modules/mySales/mySales.routes";
 import taskDashboardRoutes from "./modules/taskDashboard/taskDashboard.routes";
 import leadRoutes from "./modules/lead/lead.routes";
 import salesTargetRoutes from "./modules/salesTarget/salesTarget.routes";
+import documentRoutes from "./modules/document/document.routes";
 import swaggerUi from "swagger-ui-express";
 import { initChatSocket } from "./Notigication/chat";
 import { initTaskSocket } from "./Notigication/task";
@@ -191,6 +192,9 @@ app.use("/admin", leadRoutes);
 app.use("/api", leadRoutes);
 app.use("/admin", salesTargetRoutes);
 app.use("/api", salesTargetRoutes);
+// Document Collection (brochures & company documents) — web (/admin) and app (/api).
+app.use("/admin", documentRoutes);
+app.use("/api", documentRoutes);
 app.use("/api", contactPublicRoutes);
 app.use("/admin", contactAdminRoutes);
 // setupTrackingRoutes and accessExtensionRoutes are mounted BEFORE
@@ -253,6 +257,7 @@ server.listen(PORT, async () => {
   await ensureTallyMastersSchema(sequelize);
   await ensureEmployeeExtraDetailsSchema(sequelize);
   await ensureEmployeeBankAccountsSchema(sequelize);
+  await ensureDocumentsSchema(sequelize);
   startCronJobs(); // ⏰ Start scheduled cron jobs (auto punch-out at 11:59 PM IST)
   startAnnouncementCronJobs(); // ⏰ Publish scheduled announcements once due
   console.log(`Server is running on http://localhost:${PORT}`);

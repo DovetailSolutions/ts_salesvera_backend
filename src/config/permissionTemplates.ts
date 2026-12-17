@@ -26,6 +26,7 @@ const ADMIN_TEMPLATE: ModuleAction[] = [
   ["announcement", "create"], ["announcement", "view"], ["announcement", "cancel"],
   ["lead", "view"], ["lead", "create"], ["lead", "update"], ["lead", "move"], ["lead", "export"],
   ["sales-target", "view"], ["sales-target", "create"], ["sales-target", "update"], ["sales-target", "export"],
+  ["document", "view"], ["document", "create"], ["document", "update"], ["document", "delete"],
 ];
 
 export const PERMISSION_TEMPLATES: Record<string, ModuleAction[]> = {
@@ -51,6 +52,7 @@ export const PERMISSION_TEMPLATES: Record<string, ModuleAction[]> = {
     ["lead", "view"], ["lead", "create"], ["lead", "update"], ["lead", "move"], ["lead", "export"],
     // Creating / editing team targets is an explicit grant for a manager.
     ["sales-target", "view"], ["sales-target", "export"],
+    ["document", "view"], ["document", "create"], ["document", "update"], ["document", "delete"],
   ],
 
   employee: [
@@ -69,5 +71,7 @@ export const PERMISSION_TEMPLATES: Record<string, ModuleAction[]> = {
     // Only takes effect once an admin turns Leads on for them (Leads Access).
     ["lead", "view"], ["lead", "create"], ["lead", "update"],
     ["sales-target", "view"],
+    // Browse / download / share company brochures and documents.
+    ["document", "view"],
   ],
 };

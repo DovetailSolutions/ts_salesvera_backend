@@ -167,6 +167,15 @@ export const PERMISSION_SEEDS = [
   { module: "sales-target", action: "create", description: "Create and assign sales targets (managers: only to their own team)" },
   { module: "sales-target", action: "update", description: "Edit or cancel sales targets (managers: only targets they created)" },
   { module: "sales-target", action: "export", description: "Export sales target reports to Excel" },
+
+  // ── Document Collection (modules/document) — brochures, price lists,
+  // catalogs, policies. Existing users are granted these once by
+  // backfillDocumentPermissions below: owners/admins/managers all four,
+  // employees view only. ─────
+  { module: "document", action: "view",   description: "Browse, preview, download and share company documents and brochures" },
+  { module: "document", action: "create", description: "Upload new company documents and brochures (admin and manager)" },
+  { module: "document", action: "update", description: "Edit, replace or activate/deactivate company documents (managers: only ones they uploaded)" },
+  { module: "document", action: "delete", description: "Delete company documents (managers: only ones they uploaded)" },
 ];
 
 export const seedPermissions = async (): Promise<void> => {
@@ -277,4 +286,77 @@ export const backfillManagerSalePersonPermissions = async (): Promise<void> => {
   console.log(
     `✅ Sale Person permissions backfilled (one-time): ${rows.length} grant(s) added for ${userIds.length} existing manager/admin/super_admin/user account(s)`
   );
+};
+
+// ============================================================
+// One-time backfill for the Document Collection module: every EXISTING
+// owner/admin/manager gets document:view/create/update/delete and every
+// existing employee gets document:view, so the feature works on deploy
+// without anyone hand-granting it. New users get the same through
+// PERMISSION_TEMPLATES. Tracked in "permission_backfills" like
+// backfillManagerSalePersonPermissions above, so an admin's later revoke is
+// never undone by a restart. Do not change DOCUMENTS_BACKFILL_KEY.
+// ============================================================
+const DOCUMENTS_BACKFILL_KEY = "documents-v1";
+
+export const DOCUMENT_BACKFILL_GRANTS: Record<string, string[]> = {
+  user: ["view", "create", "update", "delete"],
+  admin: ["view", "create", "update", "delete"],
+  manager: ["view", "create", "update", "delete"],
+  employee: ["view"],
+};
+
+export const backfillDocumentPermissions = async (): Promise<void> => {
+  await sequelize.query(`
+    CREATE TABLE IF NOT EXISTS "permission_backfills" (
+      "key" VARCHAR(100) PRIMARY KEY,
+      "ranAt" TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+
+  const [alreadyRan] = await sequelize.query(
+    `SELECT 1 FROM "permission_backfills" WHERE "key" = :key`,
+    { replacements: { key: DOCUMENTS_BACKFILL_KEY } }
+  );
+  if ((alreadyRan as any[]).length > 0) return;
+
+  const perms = await Permission.findAll({ where: { module: "document" } });
+  if (perms.length === 0) return;
+  const permIdByAction = new Map<string, number>((perms as any[]).map((p) => [p.action, p.id]));
+
+  const users = await User.findAll({
+    where: { role: { [Op.in]: Object.keys(DOCUMENT_BACKFILL_GRANTS) } },
+    attributes: ["id", "role"],
+  });
+
+  const userIds = (users as any[]).map((u) => u.id);
+  const existing = userIds.length
+    ? await UserPermission.findAll({
+        where: { userId: { [Op.in]: userIds }, permissionId: { [Op.in]: Array.from(permIdByAction.values()) } },
+        attributes: ["userId", "permissionId"],
+      })
+    : [];
+  const existingKeys = new Set((existing as any[]).map((r) => `${r.userId}:${r.permissionId}`));
+
+  const rows: any[] = [];
+  for (const u of users as any[]) {
+    for (const action of DOCUMENT_BACKFILL_GRANTS[u.role] ?? []) {
+      const permId = permIdByAction.get(action);
+      if (permId && !existingKeys.has(`${u.id}:${permId}`)) {
+        rows.push({ userId: u.id, permissionId: permId, companyId: null, grantedBy: u.id });
+      }
+    }
+  }
+
+  // Chunked so a large installation does not build one enormous INSERT.
+  for (let i = 0; i < rows.length; i += 1000) {
+    await UserPermission.bulkCreate(rows.slice(i, i + 1000));
+  }
+
+  await sequelize.query(
+    `INSERT INTO "permission_backfills" ("key") VALUES (:key) ON CONFLICT DO NOTHING`,
+    { replacements: { key: DOCUMENTS_BACKFILL_KEY } }
+  );
+
+  console.log(`✅ Document permissions backfilled (one-time): ${rows.length} grant(s) for ${userIds.length} existing account(s)`);
 };
