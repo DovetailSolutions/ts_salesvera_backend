@@ -1313,6 +1313,7 @@ export const initChatSocket = (io: Server) => {
             "email",
             "role",
             "onlineSatus",
+            "profile", // profile photo URL — shown as the chat avatar
           ],
           order: [["id", "DESC"]],
           limit,
@@ -1670,7 +1671,7 @@ export const initChatSocket = (io: Server) => {
             {
               model: User,
               as: "user",
-              attributes: ["id", "firstName", "lastName", "email", "role", "onlineSatus"] // Adjust based on your User model
+              attributes: ["id", "firstName", "lastName", "email", "role", "onlineSatus", "profile"] // profile = photo URL for the member avatar
             }
           ]
         });
