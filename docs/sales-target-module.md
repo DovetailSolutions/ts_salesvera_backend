@@ -8,9 +8,9 @@ Backend: `src/modules/salesTarget/` · migrations `0066`–`0068`, `0073` (weekl
 |---|---|---|---|---|
 | Owner (`user`) / Admin | yes | yes | whole company | create, edit, cancel, export |
 | Manager | yes | yes | self + reporting tree | view, export by default; create/edit **only if granted** `sales-target:create/update`, only for their own team, never themselves, and only targets they created |
-| Employee | **no** (403 `SALES_TARGET_MOBILE_ONLY`) | yes | own targets only | nothing |
+| Employee | yes: **My Sales Target** (read-only) | yes | own targets only | nothing |
 
-Permissions (`sales-target`): `view`, `create`, `update`, `export`. Every route checks the JWT, role, company and mobile-only rule, then the permission. Every row is checked against the caller's scope again, so a changed id returns 404.
+Permissions (`sales-target`): `view`, `create`, `update`, `export`. Every route checks the JWT, role and company, then the permission. Every row is checked against the caller's scope again, so a changed id returns 404.
 
 ## How achievement is calculated
 

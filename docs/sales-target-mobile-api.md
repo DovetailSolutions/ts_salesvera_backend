@@ -34,7 +34,7 @@ The examples below are real responses from the demo company (trimmed where marke
 | **Manager** | Yes: "My Target" + "Team Targets" | Own + their team's targets | Only if the admin granted `sales-target:create/update` (`access.canCreate / canUpdate`) |
 | Admin / Owner | Web (works on `/api` too) | Whole company | Yes |
 
-- The employee experience is **mobile only**: the web refuses employees with 403 `SALES_TARGET_MOBILE_ONLY`.
+- Employees also have **My Sales Target** on the web (same `/sales-targets/mine` data, same read-only rules).
 - **How achievement is counted** (show `data.definition` in an info sheet): Achieved = sale orders **created** in the target period (India time) **minus orders cancelled**, credited to the order's owner. An order created from a lead counts for the lead owner. The amount is **after discount, before GST**. A cancellation after the period ended leaves that closed period alone and comes off the current target. Leads never count. The app **never calculates achievement itself**; it always shows the API's numbers.
 
 ---
@@ -415,7 +415,6 @@ Socket event `sales_target_updated` `{ targetId }` means the achievement changed
 | HTTP | `data.code` | Meaning / what the app should do |
 |---|---|---|
 | 401 | – | Token missing, expired or invalid: refresh the token or log in again |
-| 403 | `SALES_TARGET_MOBILE_ONLY` | Employee using a web token |
 | 403 | `SALES_TARGET_ROLE` | Role without Sales Target |
 | 403 | – | No permission for this action (e.g. employee creating, manager without `create`): hide the button, show `message` |
 | 403 | `ASSIGNEE_NOT_ALLOWED` | Manager chose someone outside their team (or themself) |

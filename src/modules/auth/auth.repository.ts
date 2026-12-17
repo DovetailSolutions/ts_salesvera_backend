@@ -148,7 +148,9 @@ export const findUserWithProfileIncludes = (id: number, role: string, includeCom
   ];
 
   const include: any[] = [
-    { model: Branch, as: "branch", attributes: ["id", "branchName", "branchCode", "latitude", "longitude", "geoRadius"] },
+    // branchCity/State/Country: the web sale order form uses the own branch's
+    // state for CGST+SGST vs IGST when an employee can't see the branch list.
+    { model: Branch, as: "branch", attributes: ["id", "branchName", "branchCode", "branchCity", "branchState", "branchCountry", "latitude", "longitude", "geoRadius"] },
     { model: Department, as: "department", attributes: ["id", "deptName", "deptCode"] }
   ];
 

@@ -896,6 +896,22 @@ export const exportLeads = async (caller: Caller, query: any): Promise<{ buffer:
 
 // ── Sales order from a lead ──────────────────────────────────────────────
 
+/**
+ * The full sale order created from a lead, for anyone who can see the lead
+ * (employee: own leads; manager: team; admin: company), whatever its status —
+ * a cancelled order still opens. Lists hide cancelled orders, so the lead page
+ * opens its order from here instead of sending people to a list.
+ */
+export const getLeadSalesOrder = async (caller: Caller, leadId: number) => {
+  const lead = await findVisibleLead(caller, leadId);
+  if (!lead.salesOrderId) throw new ServiceError("This lead has no sales order yet", 404, { code: "NO_SALES_ORDER" });
+  const order: any = await Quotations.findOne({ where: { id: lead.salesOrderId, companyId: lead.companyId } });
+  if (!order) throw new ServiceError("Sales order not found", 404);
+  const plain = order.toJSON();
+  // Some rows store the document one level deeper (quotation.quotation), as in My Sales.
+  return { ...plain, quotation: plain.quotation?.quotation || plain.quotation || {}, leadId: lead.id };
+};
+
 /** What the sale order form should start with: the client and the lead's items at today's prices. */
 export const getSalesOrderPrefill = async (caller: Caller, leadId: number) => {
   const details = await getLeadDetails(caller, leadId);
