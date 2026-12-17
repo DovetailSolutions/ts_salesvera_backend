@@ -29,7 +29,7 @@ import { recalculateTarget, initSalesTargets } from "./salesTarget.ledger";
 //   GET    /sales-targets/:id/orders          the qualifying sale orders
 //   POST   /sales-targets/:id/recalculate     rebuild the contribution ledger (idempotent; needs update)
 //
-// Every route: JWT → role / company / mobile-only gate → permission
+// Every route: JWT → role / company gate → permission
 // (sales-target:view | create | update | export). Visibility of each row is
 // enforced again in the service (company + team scope), so changing an id
 // in the URL never reveals another person's or company's target.

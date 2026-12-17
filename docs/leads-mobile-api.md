@@ -282,8 +282,6 @@ curl "$BASE/api/leads/dashboard?from=2026-12-01&to=2026-12-14" -H "Authorization
 - A manager's covers their own plus their team's.
 - Managers can add `?scope=mine` to see only their own.
 
-**Paging (optional):** add `perfPage=N` to get `employeePerformance` 10 rows at a time, plus `employeePerformancePagination` = `{ page, limit, total, totalPages, hasPrev, hasNext }`. Without `perfPage` the full list comes back as before.
-
 ```json
 {
   "today": "2026-12-14",
@@ -300,6 +298,50 @@ curl "$BASE/api/leads/dashboard?from=2026-12-01&to=2026-12-14" -H "Authorization
 ```
 
 Make each card tappable, and have it open the list with the matching filter. For example, "Due today" opens `/leads/mine?followUp=today` and "Won" opens `?status=won`.
+
+### Employee performance paging
+
+`employeePerformance` can be loaded 10 people at a time. Add `perfPage` (1, 2, 3…) to the same call. All the other filters still apply.
+
+```bash
+curl "$BASE/api/leads/dashboard?perfPage=1&from=2026-12-01&to=2026-12-31" -H "Authorization: Bearer $TOKEN"
+```
+
+```json
+{
+  "total": 79,
+  "counts": { "new": 13, "contacted": 7, "interested": 0, "won": 57, "lost": 2 },
+  "conversionRate": 72.2,
+  "orderValue": 1030752,
+  "followUps": { "dueToday": 1, "overdue": 5 },
+  "employeePerformance": [        // at most 10 rows: this page only
+    { "ownerId": 5,  "name": "Neha Singh",   "role": "employee", "total": 54, "won": 40, "lost": 2, "open": 12, "conversionRate": 74.1, "orderValue": 722502 },
+    { "ownerId": 65, "name": "Aadhya Reddy", "role": "employee", "total": 9,  "won": 7,  "lost": 0, "open": 2,  "conversionRate": 77.8, "orderValue": 166450 }
+  ],
+  "employeePerformancePagination": {
+    "page": 1,          // the page you asked for
+    "limit": 10,        // fixed: 10 people per page
+    "total": 10,        // people with leads in these filters
+    "totalPages": 1,
+    "hasPrev": false,
+    "hasNext": false
+  }
+}
+```
+
+**Rules:**
+- **Page size is fixed at 10.** There is no `limit` parameter.
+- **Order:** most won first, then most leads, then by user id. The order is stable, so pages don't repeat or skip people.
+- **The cards don't change.** `total`, `counts`, `conversionRate`, `orderValue` and `followUps` always cover all the leads in scope, never just the people on this page.
+- **Without `perfPage`**, the full list comes back unpaged and `employeePerformancePagination` is left out. Older app versions keep working.
+- **A missing, zero or non-number `perfPage`** (for example `perfPage=abc`) is treated as page 1.
+- **A page past the end** returns `employeePerformance: []`, with `hasNext: false`.
+- **Employees, and `scope=mine`,** always get `employeePerformance: []` and pagination with `total: 0`. The app should hide the section for them.
+
+**In the app:**
+- Show the first page with `perfPage=1`.
+- Use **Load more** or infinite scroll: while `hasNext` is true, call again with `perfPage = page + 1` and add the rows to the list.
+- When filters change, start again from `perfPage=1`.
 
 ---
 

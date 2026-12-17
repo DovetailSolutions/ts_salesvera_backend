@@ -23,6 +23,7 @@ import * as LeadService from "./lead.service";
 //   PATCH  /leads/:id                        edit products / notes / follow-up / source
 //   POST   /leads/:id/status                 { status } — any, until the lead has its order
 //   POST   /leads/:id/move                   { ownerId } — admin / manager
+//   GET    /leads/:id/sales-order            the lead's sale order (any status), read-only
 //   GET    /leads/:id/sales-order/prefill    sale order form pre-fill
 //   POST   /leads/:id/sales-order            create the sale order → lead Won
 //   GET    /leads/modules/employees          admin: employees + Leads switch
@@ -135,6 +136,9 @@ router.post("/leads/:id/status", ...gate("update"), handle(async (req, res) =>
 
 router.post("/leads/:id/move", ...gate("move"), handle(async (req, res) =>
   send(res, 200, "Lead moved", await LeadService.moveLead(callerOf(req), Number(req.params.id), req.body ?? {}))));
+
+router.get("/leads/:id/sales-order", ...gate("view"), checkPermission("quotation", "view"), handle(async (req, res) =>
+  send(res, 200, "Lead sales order", await LeadService.getLeadSalesOrder(callerOf(req), Number(req.params.id)))));
 
 router.get("/leads/:id/sales-order/prefill", ...gate("update"), handle(async (req, res) =>
   send(res, 200, "Sales order pre-fill", await LeadService.getSalesOrderPrefill(callerOf(req), Number(req.params.id)))));

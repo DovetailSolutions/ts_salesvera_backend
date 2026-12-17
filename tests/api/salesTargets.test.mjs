@@ -109,12 +109,15 @@ test("A2 access flags per role", async () => {
   const e = await call("GET", "/api/sales-targets/access", S.emp); ok(e);
   assert.equal(e.data.scope, "self"); assert.equal(e.data.canCreate, false); assert.equal(e.data.canUpdate, false); assert.equal(e.data.canExport, false);
   const ew = await call("GET", "/admin/sales-targets/access", S.empWeb); ok(ew);
-  assert.equal(ew.data.enabled, false, "employee web: not enabled");
+  assert.equal(ew.data.enabled, true, "employee web: enabled"); assert.equal(ew.data.scope, "self"); assert.equal(ew.data.canCreate, false);
 });
 
-test("A3 employee on web is refused (mobile only)", async () => {
-  const r = await call("GET", "/admin/sales-targets/mine", S.empWeb);
-  assert.equal(r.status, 403); assert.equal(r.data?.code, "SALES_TARGET_MOBILE_ONLY");
+test("A3 employee on web sees their own targets, same as the app", async () => {
+  const w = await call("GET", "/admin/sales-targets/mine", S.empWeb); ok(w);
+  const a = await call("GET", "/api/sales-targets/mine", S.emp); ok(a);
+  assert.deepEqual(w.data.history?.map((t) => t.id), a.data.history?.map((t) => t.id));
+  assert.equal((await call("POST", "/admin/sales-targets", S.empWeb, { name: "x", ...win(), targetAmount: 1, employeeIds: [S.neha.id] })).status, 403);
+  assert.equal((await call("GET", `/admin/sales-targets/employees/${S.amit.id}`, S.empWeb)).status, 403);
 });
 
 test("A4 employee can't create, edit, list others, export or open reports", async () => {

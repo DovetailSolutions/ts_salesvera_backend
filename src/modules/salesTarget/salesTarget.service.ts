@@ -21,7 +21,7 @@ import {
 //   manager                 targets of themselves and of their team (the
 //                           company-scoped creator tree, as in Leads), and
 //                           team targets of their own team or sub-teams
-//   employee                only their own targets, mobile app only
+//   employee                only their own targets (mobile app and web)
 // Writing needs sales-target:create / update. A manager may create targets
 // only for members of their own team and edit only targets they created.
 //
@@ -83,20 +83,16 @@ export const assertAccess = async (caller: Caller) => {
   if (!isAdmin(caller) && !isManager(caller) && !isEmployee(caller)) {
     throw new ServiceError("Sales Target is not available for your role", 403, { code: "SALES_TARGET_ROLE" });
   }
-  if (isEmployee(caller) && caller.channel === "web") {
-    throw new ServiceError("Sales Target is available in the SalesVera mobile app", 403, { code: "SALES_TARGET_MOBILE_ONLY" });
-  }
   companyOf(caller);
 };
 
 /** What the app / web needs to decide which menus and buttons to show. */
 export const getMyAccess = async (caller: Caller) => {
   const roleOk = isAdmin(caller) || isManager(caller) || isEmployee(caller);
-  const webBlocked = isEmployee(caller) && caller.channel === "web";
   const [view, create, update, exportOk] = roleOk
     ? await Promise.all([can(caller, "view"), can(caller, "create"), can(caller, "update"), can(caller, "export")])
     : [false, false, false, false];
-  const enabled = roleOk && !webBlocked && view;
+  const enabled = roleOk && view;
   return {
     enabled,
     role: caller.role,

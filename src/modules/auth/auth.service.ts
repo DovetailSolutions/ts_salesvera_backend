@@ -19,6 +19,7 @@ import { getJobPersonalDetails } from "../shared/jobPersonalDetails";
 import { buildCelebrations } from "../birthday/celebrationInfo";
 import { leadsEnabledOrFalse } from "../lead/lead.access";
 import { parseJoiningDate, saveJoiningDate } from "../employeeProfile/joiningDate";
+import { getTallyBranchLock } from "../shared/tallyBranchLock";
 
 // ============================================================
 // Auth service — validation + orchestration. Byte-for-byte port of the
@@ -716,6 +717,28 @@ export const getProfile = async (userId: number, role: string, companyId: number
     const activeCompany = await AuthRepo.findCompanyWithFullDetail(Number(companyId));
     if (user && activeCompany) {
       (user as any).dataValues.company = activeCompany;
+    }
+  } else if (role === "employee" && companyId && user) {
+    // Employees on the web got no company at all (the adminId association
+    // never matches them), so the web sale order form had no company name,
+    // bank or branch and could not be submitted. Give them the same view the
+    // mobile GET /api/getprofile gives (controller/user.ts GetProfile):
+    // branches only when the admin allowed it (canViewAllBranches), and only
+    // the main branch when the company is connected to Tally.
+    const activeCompany: any = await AuthRepo.findCompanyWithFullDetail(Number(companyId));
+    if (activeCompany) {
+      const company: any = activeCompany.get({ plain: true });
+      const lock = await getTallyBranchLock(Number(companyId));
+      if (lock?.tallyConnected) {
+        company.branches = lock.mainBranch ? (company.branches || []).filter((b: any) => Number(b.id) === lock.mainBranch!.id) : [];
+        company.branchListMode = "tally_main_branch";
+      } else if ((user as any).canViewAllBranches) {
+        company.branchListMode = "all";
+      } else {
+        delete company.branches;
+        company.branchListMode = "hidden";
+      }
+      (user as any).dataValues.company = company;
     }
   }
 
