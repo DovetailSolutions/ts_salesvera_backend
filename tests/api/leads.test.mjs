@@ -104,10 +104,13 @@ test("A6 tampered / expired-style JWT → 401", async () => {
   assert.equal(r.status, 401);
 });
 
-test("A7 employee is mobile-only: a web token gets 403 LEADS_MOBILE_ONLY", async () => {
+test("A7 employee with Leads on can use it on the web too: own leads only", async () => {
   const r = await call("GET", "/admin/leads/mine", S.empWeb);
-  assert.equal(r.status, 403);
-  assert.equal(r.data?.code, "LEADS_MOBILE_ONLY");
+  assert.equal(r.status, 200, r.body?.message);
+  assert.ok(r.data.items.every((l) => l.owner?.id === S.nehaId || l.ownerId === S.nehaId), "only the employee's own leads");
+  const all = await call("GET", "/admin/leads", S.empWeb);
+  assert.equal(all.status, 200, all.body?.message);
+  assert.ok(all.data.items.every((l) => l.owner?.id === S.nehaId || l.ownerId === S.nehaId), "/leads is scoped to own leads");
 });
 
 // ── B. Module activation ──────────────────────────────────────────────────
@@ -120,6 +123,9 @@ test("B1 admin disables Leads for the employee → app APIs 403, profile false",
     assert.equal(x.status, 403, p);
     assert.equal(x.data?.code, "LEADS_DISABLED", p);
   }
+  const w = await call("GET", "/admin/leads/mine", S.empWeb);
+  assert.equal(w.status, 403, "web token is blocked too when Leads is off");
+  assert.equal(w.data?.code, "LEADS_DISABLED");
   const c = await call("POST", "/api/leads", S.emp, { customerId: 1 });
   assert.equal(c.status, 403);
   const prof = await call("GET", "/api/getprofile", S.emp);

@@ -24,7 +24,7 @@ BASE=http://localhost:4800      # use your server URL in the app
 | Admin / Owner | Web only (works on `/api` too) | Whole company | Yes, anyone in the company |
 
 - When Leads is **off** for an employee, every Leads API returns **403** with `data.code = "LEADS_DISABLED"`. Their leads are kept, and the admin and their manager can still see them.
-- **Employees can't use Leads on the web**: a web token gets 403 `LEADS_MOBILE_ONLY`.
+- **Employees can use Leads on the web too** (My Leads, My Lead Dashboard), with the same rules as the app: their own leads only, and only while the admin has Leads switched on.
 
 ---
 
@@ -402,7 +402,6 @@ When the user taps a notification with `type === "lead"`, open **Lead Details** 
 |---|---|---|
 | 401 | – | Token missing, expired or invalid: refresh the token or log in again |
 | 403 | `LEADS_DISABLED` | Admin turned Leads off for this employee: hide the menu |
-| 403 | `LEADS_MOBILE_ONLY` | Employee using a web token |
 | 403 | `OWNER_NOT_ELIGIBLE` | Chosen owner is outside the user's scope |
 | 400 | `OWNER_LEADS_DISABLED` | Chosen owner doesn't have Leads on |
 | 400 | `SAME_STATUS` / `SAME_OWNER` | Nothing to change |

@@ -69,9 +69,8 @@ export const assertLeadsAccess = async (caller: Caller) => {
     return;
   }
   if (!isEmployee(caller)) throw new ServiceError("Leads is not available for your role", 403, { code: "LEADS_ROLE" });
-  if (caller.channel === "web") {
-    throw new ServiceError("Leads is available in the SalesVera mobile app", 403, { code: "LEADS_MOBILE_ONLY" });
-  }
+  // Employees use Leads on the web too (same rules as the app): only the
+  // admin's Leads switch below and the lead permissions decide.
   companyOf(caller);
   if (!(await isLeadsEnabled(caller.userId))) {
     throw new ServiceError("The Leads module is not enabled for your account. Please contact your admin.", 403, { code: "LEADS_DISABLED" });
