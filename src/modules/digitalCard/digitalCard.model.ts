@@ -2,6 +2,7 @@ import { DataTypes, Model } from "sequelize";
 import { sequelize } from "../../config/dbConnection";
 
 // Table created by migration 0075_digital_cards. One card per user.
+// Its "website" column is no longer used (the card shows no links).
 export class DigitalCard extends Model {
   public id!: number;
   public userId!: number;
@@ -12,7 +13,6 @@ export class DigitalCard extends Model {
   public bio!: string | null;
   public showPhone!: boolean;
   public showEmail!: boolean;
-  public website!: string | null;
   public viewCount!: number;
   public contactCount!: number;
   public readonly createdAt!: Date;
@@ -30,7 +30,6 @@ DigitalCard.init(
     bio: { type: DataTypes.STRING(300), allowNull: true },
     showPhone: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
     showEmail: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
-    website: { type: DataTypes.STRING(255), allowNull: true },
     viewCount: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
     contactCount: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
   },

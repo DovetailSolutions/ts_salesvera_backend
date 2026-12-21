@@ -13,7 +13,7 @@ import { isCardCode, isHoneypotFilled, parseVisitorContact } from "./digitalCard
 //
 // App (mounted on /api):
 //   GET   /digital-card/me             my card (created on first call) + QR link + preview
-//   PATCH /digital-card/me             { enabled, jobTitle, bio, showPhone, showEmail, website }
+//   PATCH /digital-card/me             { enabled, jobTitle, bio, showPhone, showEmail }
 //   POST  /digital-card/me/regenerate  new code — the old QR stops working
 //
 // Public, no login (mounted on /card) — what the QR code opens:

@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  parseSocial, parseCardUpdate, parseVisitorContact, isHoneypotFilled, buildVCard, escapeHtml, newCardCode, isCardCode,
+  parseCardUpdate, parseVisitorContact, isHoneypotFilled, buildVCard, escapeHtml, newCardCode, isCardCode,
 } from "../../src/modules/digitalCard/digitalCard.validation";
 import { parseSource, SOURCE_LABELS } from "../../src/modules/lead/lead.validation";
 import { MANUAL_SOURCES } from "../../src/modules/lead/lead.constants";
@@ -16,28 +16,10 @@ const throwsStatus = (fn: () => unknown, status: number, re?: RegExp) =>
     return true;
   });
 
-test("website: scheme added when missing, full URLs kept", () => {
-  assert.equal(parseSocial("website", "acme.in"), "https://acme.in/");
-  assert.equal(parseSocial("website", "http://acme.in/about"), "http://acme.in/about");
-  assert.equal(parseSocial("website", "https://www.acme.in"), "https://www.acme.in/");
-});
-
-test("website: blank → null; bad scheme or junk → 400", () => {
-  assert.equal(parseSocial("website", ""), null);
-  assert.equal(parseSocial("website", "   "), null);
-  assert.equal(parseSocial("website", null), null);
-  throwsStatus(() => parseSocial("website", "javascript:alert(1)"), 400);
-  throwsStatus(() => parseSocial("website", "ftp://acme.in"), 400);
-  throwsStatus(() => parseSocial("website", "localhost"), 400);
-  throwsStatus(() => parseSocial("website", "https://user:pw@acme.in"), 400);
-  throwsStatus(() => parseSocial("website", `https://acme.in/${"a".repeat(300)}`), 400, /too long/);
-  throwsStatus(() => parseSocial("website", 42 as any), 400);
-});
-
 test("card update: only known fields, validated", () => {
   assert.deepEqual(parseCardUpdate({ enabled: false, jobTitle: "  Sales   Lead ", bio: "" }), { enabled: false, jobTitle: "Sales Lead", bio: null });
-  assert.deepEqual(parseCardUpdate({ showPhone: "false", website: "acme.in" }), { showPhone: false, website: "https://acme.in/" });
-  for (const gone of ["linkedin", "instagram", "facebook", "twitter"]) throwsStatus(() => parseCardUpdate({ [gone]: "x" }), 400, /can't be changed/);
+  assert.deepEqual(parseCardUpdate({ showPhone: "false" }), { showPhone: false });
+  for (const gone of ["website", "linkedin", "instagram", "facebook", "twitter"]) throwsStatus(() => parseCardUpdate({ [gone]: "x" }), 400, /can't be changed/);
   throwsStatus(() => parseCardUpdate({ code: "abc" }), 400, /code/);
   throwsStatus(() => parseCardUpdate({ userId: 5 }), 400);
   throwsStatus(() => parseCardUpdate({}), 400, /Nothing/);

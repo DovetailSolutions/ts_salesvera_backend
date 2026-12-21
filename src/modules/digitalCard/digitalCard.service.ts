@@ -8,7 +8,7 @@ import { NotificationType } from "../../app/model/Notification";
 import { Lead, LeadHistory, OPEN_STATUSES } from "../lead/lead.models";
 import { DigitalCard } from "./digitalCard.model";
 import {
-  SOCIAL_FIELDS, SOCIAL_LABELS, SocialField, VisitorContact, buildVCard, newCardCode, parseCardUpdate,
+  VisitorContact, buildVCard, newCardCode, parseCardUpdate,
 } from "./digitalCard.validation";
 
 // ============================================================
@@ -19,7 +19,6 @@ import {
 // person who scanned it can:
 //   • see the card owner's profile (name, photo, job title, company)
 //   • save the contact (.vcf download)
-//   • open the website (the card's own, else the company's)
 //   • share their own contact → it becomes a client of the card owner and a
 //     lead (status New, source "QR scan") owned by them, with a push
 //     notification. A visitor who is already a client of the company is not
@@ -61,31 +60,12 @@ const loadOwner = async (userId: number, companyId: number | null) => {
   if (!user) return null;
   let company: any = null;
   if (companyId) {
-    [company] = await sequelize.query(`SELECT "id", "companyName", "website" FROM "companies" WHERE "id" = :companyId`, {
+    [company] = await sequelize.query(`SELECT "id", "companyName" FROM "companies" WHERE "id" = :companyId`, {
       replacements: { companyId },
       type: QueryTypes.SELECT,
     });
   }
   return { user, company: company ?? null };
-};
-
-const socialsOf = (card: DigitalCard, companyWebsite: string | null) => {
-  const links: { type: SocialField; label: string; url: string }[] = [];
-  for (const f of SOCIAL_FIELDS) {
-    const url = (card as any)[f] as string | null;
-    if (url) links.push({ type: f, label: SOCIAL_LABELS[f], url });
-  }
-  // No personal website → the company's, if it has one.
-  if (!card.website && companyWebsite) {
-    const site = /^https?:\/\//i.test(companyWebsite) ? companyWebsite : `https://${companyWebsite}`;
-    try {
-      const u = new URL(site);
-      if (["http:", "https:"].includes(u.protocol)) links.push({ type: "website", label: SOCIAL_LABELS.website, url: u.toString() });
-    } catch {
-      /* not a usable URL — leave it out */
-    }
-  }
-  return links;
 };
 
 const cardUrl = (baseUrl: string, code: string) => `${baseUrl.replace(/\/+$/, "")}/card/${code}`;
@@ -101,7 +81,6 @@ const toOwnerView = async (card: DigitalCard, baseUrl: string) => {
     bio: card.bio,
     showPhone: card.showPhone,
     showEmail: card.showEmail,
-    website: card.website,
     viewCount: card.viewCount,
     contactCount: card.contactCount,
     // What the public page shows today (job title falls back to the profile's).
@@ -112,7 +91,6 @@ const toOwnerView = async (card: DigitalCard, baseUrl: string) => {
       companyName: owner.company?.companyName ?? null,
       phone: card.showPhone ? owner.user.phone || null : null,
       email: card.showEmail ? owner.user.email || null : null,
-      links: socialsOf(card, owner.company?.website ?? null),
     },
     updatedAt: card.updatedAt,
   };
@@ -164,7 +142,6 @@ export interface PublicCard {
   companyName: string | null;
   phone: string | null;
   email: string | null;
-  links: { type: SocialField; label: string; url: string }[];
 }
 
 /** The card behind a public code, or null when it doesn't exist / is off / its owner left. */
@@ -185,7 +162,6 @@ export const findPublicCard = async (code: string): Promise<PublicCard | null> =
     companyName: owner.company?.companyName ?? null,
     phone: card.showPhone && u.phone ? String(u.phone) : null,
     email: card.showEmail && u.email ? String(u.email) : null,
-    links: socialsOf(card, owner.company?.website ?? null),
   };
 };
 
@@ -212,7 +188,6 @@ export const vCardOf = (p: PublicCard, baseUrl: string) =>
     title: p.jobTitle,
     phone: withCountryCode(p.phone),
     email: p.email,
-    urls: p.links.map((l) => l.url),
     cardUrl: cardUrl(baseUrl, p.card.code),
   });
 

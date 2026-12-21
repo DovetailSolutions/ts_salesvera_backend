@@ -6,15 +6,6 @@ import { ServiceError } from "../shared/serviceError";
 // No database, so tests/unit/digitalCardValidation.test.ts loads it directly.
 // ============================================================
 
-// The only link a card shows (LinkedIn / Instagram / Facebook / X were dropped).
-export const SOCIAL_FIELDS = ["website"] as const;
-export type SocialField = (typeof SOCIAL_FIELDS)[number];
-
-export const SOCIAL_LABELS: Record<SocialField, string> = {
-  website: "Website",
-};
-
-export const MAX_URL = 255;
 export const MAX_JOB_TITLE = 100;
 export const MAX_BIO = 300;
 export const MAX_VISITOR_NAME = 100;
@@ -23,29 +14,6 @@ export const MAX_VISITOR_MESSAGE = 500;
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const INDIA_MOBILE_RE = /^[6-9]\d{9}$/;
-
-/** The website link: "acme.in" → "https://acme.in/"; "" / null → null; bad value → 400. */
-export const parseSocial = (field: SocialField, value: unknown): string | null => {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== "string") throw new ServiceError(`${SOCIAL_LABELS[field]} must be text`, 400, { field });
-  const raw = value.trim();
-  if (!raw) return null;
-  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`;
-
-  let url: URL;
-  try {
-    url = new URL(candidate);
-  } catch {
-    throw new ServiceError(`Please enter a valid ${SOCIAL_LABELS[field]} link`, 400, { field });
-  }
-  const host = url.hostname.toLowerCase();
-  if (!["http:", "https:"].includes(url.protocol) || !host.includes(".") || url.username || url.password) {
-    throw new ServiceError(`Please enter a valid ${SOCIAL_LABELS[field]} link`, 400, { field });
-  }
-  const out = url.toString();
-  if (out.length > MAX_URL) throw new ServiceError(`${SOCIAL_LABELS[field]} link is too long`, 400, { field });
-  return out;
-};
 
 const optionalText = (value: unknown, field: string, label: string, max: number): string | null => {
   if (value === undefined || value === null) return null;
@@ -62,7 +30,7 @@ const optionalBool = (value: unknown, field: string): boolean => {
   throw new ServiceError(`${field} must be true or false`, 400, { field });
 };
 
-export const EDITABLE_FIELDS = ["enabled", "jobTitle", "bio", "showPhone", "showEmail", ...SOCIAL_FIELDS] as const;
+export const EDITABLE_FIELDS = ["enabled", "jobTitle", "bio", "showPhone", "showEmail"] as const;
 
 /** PATCH body → only the fields that were sent, validated. Unknown fields → 400. */
 export const parseCardUpdate = (body: any): Record<string, any> => {
@@ -74,7 +42,6 @@ export const parseCardUpdate = (body: any): Record<string, any> => {
   for (const k of ["enabled", "showPhone", "showEmail"]) if (has(k)) out[k] = optionalBool(body[k], k);
   if (has("jobTitle")) out.jobTitle = optionalText(body.jobTitle, "jobTitle", "Job title", MAX_JOB_TITLE);
   if (has("bio")) out.bio = optionalText(body.bio, "bio", "About", MAX_BIO);
-  for (const f of SOCIAL_FIELDS) if (has(f)) out[f] = parseSocial(f, body[f]);
   if (!Object.keys(out).length) throw new ServiceError("Nothing to update", 400);
   return out;
 };

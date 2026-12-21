@@ -1,15 +1,11 @@
 import { PublicCard } from "./digitalCard.service";
-import { escapeHtml as e, SocialField } from "./digitalCard.validation";
+import { escapeHtml as e } from "./digitalCard.validation";
 
 // ============================================================
-// HTML for the public card page (/card/<code>). No JavaScript: the contact
+// HTML for the public card page (profile, save contact, share your contact) (/card/<code>). No JavaScript: the contact
 // form is a plain POST, so it works in any phone browser and under a strict
 // CSP (one nonce'd <style> block, images over https).
 // ============================================================
-
-const ICON_TEXT: Record<SocialField, string> = {
-  website: "www",
-};
 
 const STYLE = `
 *{box-sizing:border-box}
@@ -30,10 +26,6 @@ h1{font-size:22px;margin:10px 0 2px}
 .row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .section{padding:18px 20px}
 .section h2{font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:#64748b;margin:0 0 12px}
-.link{display:flex;align-items:center;gap:12px;padding:11px 0;border-top:1px solid #f1f5f9;text-decoration:none;color:#0f172a;font-weight:600;font-size:15px}
-.link:first-of-type{border-top:0}
-.ico{width:36px;height:36px;border-radius:10px;background:#eff6ff;color:#024ad8;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:800}
-.arrow{margin-left:auto;color:#94a3b8}
 label{display:block;font-size:13px;font-weight:600;color:#334155;margin:12px 0 6px}
 input,textarea{width:100%;font:inherit;font-size:16px;padding:12px 14px;border:1px solid #cbd5e1;border-radius:12px;background:#fff;color:#0f172a}
 input:focus,textarea:focus{outline:2px solid #93c5fd;border-color:#024ad8}
@@ -93,12 +85,7 @@ const profileBlock = (p: PublicCard, code: string) => `
       ${p.email ? `<a class="btn ghost" href="mailto:${e(p.email)}">Email</a>` : ""}
     </div>` : ""}
   </div>
-</div>
-${p.links.length ? `<div class="card section">
-  <h2>Website</h2>
-  ${p.links.map((l) => `<a class="link" href="${e(l.url)}" target="_blank" rel="noopener noreferrer nofollow">
-    <span class="ico">${ICON_TEXT[l.type]}</span>${e(l.label)}<span class="arrow">›</span></a>`).join("")}
-</div>` : ""}`;
+</div>`;
 
 const field = (name: string, label: string, s: FormState, attrs: string) => `
   <label for="${name}">${label}</label>
