@@ -67,6 +67,7 @@ import salesReportRoutes from "./modules/salesReport/salesReport.routes";
 import mySalesRoutes from "./modules/mySales/mySales.routes";
 import taskDashboardRoutes from "./modules/taskDashboard/taskDashboard.routes";
 import leadRoutes from "./modules/lead/lead.routes";
+import { digitalCardApiRoutes, digitalCardPublicRoutes } from "./modules/digitalCard/digitalCard.routes";
 import salesTargetRoutes from "./modules/salesTarget/salesTarget.routes";
 import documentRoutes from "./modules/document/document.routes";
 import swaggerUi from "swagger-ui-express";
@@ -190,6 +191,9 @@ app.use("/api", taskDashboardRoutes);
 // Leads (Basic CRM) — same routes for the web (/admin) and the mobile app (/api).
 app.use("/admin", leadRoutes);
 app.use("/api", leadRoutes);
+// Digital business card: the app's own card, and the public page its QR opens.
+app.use("/api", digitalCardApiRoutes);
+app.use("/card", digitalCardPublicRoutes);
 app.use("/admin", salesTargetRoutes);
 app.use("/api", salesTargetRoutes);
 // Document Collection (brochures & company documents) — web (/admin) and app (/api).

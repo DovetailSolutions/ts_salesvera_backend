@@ -14,7 +14,7 @@ import { generateQuotationNumber } from "../../app/controller/admin";
 import { isLeadsEnabled, leadsEnabledOrFalse } from "./lead.access";
 import { userHasPermission } from "../../config/checkPermission";
 import { orderValueSql } from "../shared/saleOrderValue";
-import { Lead, LeadHistory, LeadProduct, LeadStatus, OPEN_STATUSES, MANUAL_STATUSES, LeadEvent } from "./lead.models";
+import { Lead, LeadHistory, LeadProduct, LeadStatus, OPEN_STATUSES, MANUAL_STATUSES, MANUAL_SOURCES, LeadEvent } from "./lead.models";
 import {
   ListFilters, ProductLine, SOURCE_LABELS, STATUS_LABELS,
   assertNotClosed, assertOnlyEditableFields, assertStatusChange, conversionRate, findDuplicateLead, parseFollowUpDate, parseListFilters,
@@ -94,7 +94,9 @@ export const getMyAccess = async (caller: Caller) => {
     canMove: enabled && canMove && (isAdmin(caller) || isManager(caller)),
     canExport: enabled && canExport && (isAdmin(caller) || isManager(caller)),
     statuses: MANUAL_STATUSES,
-    sources: Object.entries(SOURCE_LABELS).map(([value, label]) => ({ value, label })),
+    // sources: what a lead can be given by hand; allSources: for filters and labels (adds "QR scan").
+    sources: MANUAL_SOURCES.map((value) => ({ value, label: SOURCE_LABELS[value] })),
+    allSources: Object.entries(SOURCE_LABELS).map(([value, label]) => ({ value, label })),
   };
 };
 
@@ -593,6 +595,7 @@ export const createLead = async (caller: Caller, body: any) => {
   }
   const customerId = parsePositiveId(body.customerId, "customerId");
   const source = parseSource(body?.source);
+  if (source === "qr_scan") throw new ServiceError("QR scan leads come only from a digital card", 400, { field: "source" });
   const notes = parseNotes(body?.notes);
   const nextFollowUpDate = parseFollowUpDate(body?.nextFollowUpDate);
   const lines = parseProducts(body?.products);
@@ -668,7 +671,13 @@ export const updateLead = async (caller: Caller, leadId: number, body: any) => {
   const companyId = existing.companyId;
 
   const changes: Record<string, any> = {};
-  if (has("source")) changes.source = parseSource(body.source);
+  if (has("source")) {
+    changes.source = parseSource(body.source);
+    // A QR lead may keep its source; no other lead can be given it.
+    if (changes.source === "qr_scan" && existing.source !== "qr_scan") {
+      throw new ServiceError("QR scan leads come only from a digital card", 400, { field: "source" });
+    }
+  }
   if (has("notes")) changes.notes = parseNotes(body.notes);
   if (has("nextFollowUpDate")) {
     // Keeping the date it already has is fine even once it's past.
