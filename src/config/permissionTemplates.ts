@@ -49,8 +49,8 @@ export const PERMISSION_TEMPLATES: Record<string, ModuleAction[]> = {
     ["profile", "view"],
     ["announcement", "create"], ["announcement", "view"], ["announcement", "cancel"],
     ["lead", "view"], ["lead", "create"], ["lead", "update"], ["lead", "move"], ["lead", "export"],
-    // Creating / editing team targets is an explicit grant for a manager.
-    ["sales-target", "view"], ["sales-target", "export"],
+    // Targets for their own team (create; edit only those they created) — migration 0076.
+    ["sales-target", "view"], ["sales-target", "create"], ["sales-target", "update"], ["sales-target", "export"],
   ],
 
   employee: [

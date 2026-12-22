@@ -161,8 +161,8 @@ export const PERMISSION_SEEDS = [
   { module: "lead", action: "export", description: "Export leads to Excel (admin and manager only)" },
 
   // ── Sales Target (modules/salesTarget) — backfilled by migration 0068:
-  // owners/admins all four, managers view + export (create/update for a
-  // manager is an explicit grant), employees view (own target, app only). ─────
+  // owners/admins all four, managers all four for their own team (0076),
+  // employees view (own target, app and web). ─────
   { module: "sales-target", action: "view",   description: "View sales targets and achievement (employees: only their own)" },
   { module: "sales-target", action: "create", description: "Create and assign sales targets (managers: only to their own team)" },
   { module: "sales-target", action: "update", description: "Edit or cancel sales targets (managers: only targets they created)" },

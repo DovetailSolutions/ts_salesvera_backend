@@ -342,10 +342,15 @@ const person = (u: any) =>
 
 /** Targets → API rows with assignee, creator and live progress. */
 export const serialize = async (targets: TargetRow[], today = istToday()) => {
-  const [ach, users] = await Promise.all([
+  const parentIds = Array.from(new Set(targets.map((t) => Number(t.parentTargetId)).filter(Boolean)));
+  const [ach, users, parents] = await Promise.all([
     achievementsOf(targets),
     userMap(targets.flatMap((t) => [t.employeeId ?? 0, t.teamManagerId ?? 0, t.createdBy, t.updatedBy ?? 0])),
+    parentIds.length
+      ? (sequelize.query(`SELECT "id", "name" FROM "sales_targets" WHERE "id" IN (:parentIds)`, { replacements: { parentIds }, type: QueryTypes.SELECT }) as Promise<any[]>)
+      : Promise.resolve([] as any[]),
   ]);
+  const parentName = new Map(parents.map((p: any) => [Number(p.id), p.name]));
   return targets.map((t) => {
     const progress = computeProgress(t, ach.get(t.id) ?? { amount: 0, orders: 0 }, today);
     const assignee = person(users.get(t.employeeId ?? t.teamManagerId ?? 0));
@@ -367,6 +372,8 @@ export const serialize = async (targets: TargetRow[], today = istToday()) => {
       targetOrderCount: t.targetOrderCount,
       description: t.description,
       batchId: t.batchId,
+      distribution: t.distribution ?? null, // team target: equal | manager | null (not split)
+      parentTarget: t.parentTargetId ? { id: Number(t.parentTargetId), name: parentName.get(Number(t.parentTargetId)) ?? null } : null,
       createdBy: person(users.get(t.createdBy)),
       updatedBy: t.updatedBy ? person(users.get(t.updatedBy)) : null,
       createdAt: t.createdAt,
@@ -535,7 +542,8 @@ export const getTargetDetails = async (caller: Caller, id: number) => {
   const target = await findVisibleTarget(caller, id);
   const [row] = await serialize([target]);
   const perms = await editRights(caller, target);
-  return { ...row, permissions: perms, definition: SALES_DEFINITION };
+  const split = target.assignmentType === "team" && target.distribution ? await splitSummary(caller, target) : null;
+  return { ...row, permissions: perms, split, definition: SALES_DEFINITION };
 };
 
 /**
@@ -639,6 +647,9 @@ export const getTargetHistory = async (caller: Caller, id: number) => {
 
 /** Can the caller edit this target? (also used for the buttons). */
 export const editRights = async (caller: Caller, target: TargetRow) => {
+  if (target.parentTargetId) {
+    return { canEdit: false, canCancel: false, canViewHistory: true, editBlockedReason: "This is a member's share of a team target. It changes with the team target and its split." };
+  }
   const ended = target.endDate < istToday();
   let ok = !isEmployee(caller) && target.status === "active" && (await can(caller, "update"));
   if (ok && isManager(caller)) ok = target.createdBy === caller.userId; // admin-created targets stay admin's
@@ -668,7 +679,8 @@ const resolveAssignees = async (caller: Caller, body: any): Promise<Assignee[]> 
   }
 
   const allowed = new Set(await peopleInScope(caller));
-  if (isManager(caller)) allowed.delete(caller.userId); // no self-assigned targets
+  // A manager can't give a target to themselves, but can to their own team (team target, split between the members).
+  if (isManager(caller) && type === "employee") allowed.delete(caller.userId);
   const rows: any[] = await sequelize.query(`SELECT "id", "role", "status", "firstName", "lastName", "email" FROM "users" WHERE "id" IN (:ids)`, {
     replacements: { ids }, type: QueryTypes.SELECT,
   });
@@ -736,7 +748,9 @@ export const createTargets = async (caller: Caller, body: any) => {
   const companyId = companyOf(caller);
   const input = parseTargetInput(body);
   const assignees = await resolveAssignees(caller, body);
+  const distribution = parseDistribution(body, assignees[0].type);
   const batchId = assignees.length > 1 ? crypto.randomUUID() : null;
+  const shares: SplitChange = { created: [], updated: [], cancelled: [] };
 
   const ids = await sequelize.transaction(async (transaction) => {
     const created: number[] = [];
@@ -745,16 +759,16 @@ export const createTargets = async (caller: Caller, body: any) => {
       await assertNoOverlap(a.type, a.id, input, companyId, transaction);
       const [row]: any = await sequelize.query(
         `INSERT INTO "sales_targets" ("companyId", "name", "targetType", "periodType", "startDate", "endDate", "assignmentType", "employeeId", "teamManagerId",
-                                      "targetAmount", "targetOrderCount", "description", "status", "batchId", "createdBy")
+                                      "targetAmount", "targetOrderCount", "description", "status", "batchId", "createdBy", "distribution")
          VALUES (:companyId, :name, :targetType, :periodType, :startDate, :endDate, :assignmentType, :employeeId, :teamManagerId,
-                 :targetAmount, :targetOrderCount, :description, 'active', :batchId, :createdBy)
+                 :targetAmount, :targetOrderCount, :description, 'active', :batchId, :createdBy, :distribution)
          RETURNING *`,
         {
           replacements: {
             companyId, ...input, assignmentType: a.type,
             employeeId: a.type === "employee" ? a.id : null,
             teamManagerId: a.type === "team" ? a.id : null,
-            batchId, createdBy: caller.userId,
+            batchId, createdBy: caller.userId, distribution,
           },
           type: QueryTypes.SELECT, transaction,
         }
@@ -762,12 +776,19 @@ export const createTargets = async (caller: Caller, body: any) => {
       const t = normalizeRow(row);
       await addHistory(t.id, "CREATED", null, snapshot(t), caller.userId, transaction);
       created.push(t.id);
+      if (distribution) {
+        // Both ways need someone to split it between; "equal" splits it now.
+        if (!(await splitMembers(t.teamManagerId!, companyId, transaction)).length) {
+          throw new ServiceError("This team has no active members to split the target between", 400, { code: "EMPTY_TEAM", field: "teamManagerId" });
+        }
+        if (distribution === "equal") mergeChange(shares, await syncEqualSplit(t, caller.userId, transaction));
+      }
     }
     return created;
   });
 
-  afterWrite.recalc(ids);
-  afterWrite.notify("assigned", ids, caller.userId);
+  afterWrite.recalc([...ids, ...shares.created]);
+  afterWrite.notify("assigned", [...ids, ...shares.created], caller.userId);
   const rows: any[] = await sequelize.query(`${SELECT_T} WHERE t."id" IN (:ids) ORDER BY t."id"`, { replacements: { ids }, type: QueryTypes.SELECT });
   return { created: ids.length, batchId, targets: await serialize(rows.map(normalizeRow)) };
 };
@@ -794,7 +815,7 @@ export const updateTarget = async (caller: Caller, id: number, body: any) => {
     if (String(body?.status ?? "").toLowerCase() === "cancelled") {
       await sequelize.query(`UPDATE "sales_targets" SET "status" = 'cancelled', "updatedBy" = :by, "updatedAt" = NOW() WHERE "id" = :id`, { replacements: { id, by: caller.userId }, transaction });
       await addHistory(id, "CANCELLED", snapshot(current), { ...snapshot(current), status: "cancelled" }, caller.userId, transaction);
-      return { kind: "cancelled" as const, reassigned: false };
+      return { kind: "cancelled" as const, reassigned: false, shares: await applyShares(current, new Map(), caller.userId, transaction) };
     }
     if (body?.status !== undefined && String(body.status).toLowerCase() !== "active") throw new ServiceError("status can only be set to cancelled", 400, { field: "status" });
     if (!rights.canEdit) throw new ServiceError(rights.editBlockedReason || "This target can't be edited", 400, { code: "TARGET_ENDED" });
@@ -823,7 +844,7 @@ export const updateTarget = async (caller: Caller, id: number, body: any) => {
     const before = snapshot(current);
     const after = snapshot(next);
     const changed = SNAPSHOT_FIELDS.filter((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]));
-    if (!changed.length) return { kind: "unchanged" as const, reassigned: false };
+    if (!changed.length) return { kind: "unchanged" as const, reassigned: false, shares: emptyChange() };
 
     await sequelize.query(
       `UPDATE "sales_targets" SET "name" = :name, "periodType" = :periodType, "startDate" = :startDate, "endDate" = :endDate, "targetType" = :targetType,
@@ -839,12 +860,18 @@ export const updateTarget = async (caller: Caller, id: number, body: any) => {
     if (changed.some((k) => assignKeys.includes(k))) await addHistory(id, "REASSIGNED", pick(before, assignKeys), pick(after, assignKeys), caller.userId, transaction);
     if (changed.some((k) => periodKeys.includes(k))) await addHistory(id, "PERIOD_CHANGED", pick(before, periodKeys), pick(after, periodKeys), caller.userId, transaction);
     if (otherKeys.length) await addHistory(id, "UPDATED", pick(before, otherKeys), pick(after, otherKeys), caller.userId, transaction);
-    return { kind: "updated" as const, reassigned: changed.some((k) => assignKeys.includes(k)) };
+    const shares = await syncSplitAfterEdit(current, normalizeRow({ ...next, id }), caller.userId, transaction);
+    return { kind: "updated" as const, reassigned: changed.some((k) => assignKeys.includes(k)), shares };
   });
 
   if (result.kind !== "unchanged") {
-    afterWrite.recalc([id]);
-    if (result.kind === "updated") afterWrite.notify(result.reassigned ? "assigned" : "updated", [id], caller.userId);
+    const { created, updated, cancelled } = result.shares;
+    afterWrite.recalc([id, ...created, ...updated, ...cancelled]);
+    if (result.kind === "updated") {
+      afterWrite.notify(result.reassigned ? "assigned" : "updated", [id], caller.userId);
+      afterWrite.notify("assigned", created, caller.userId);
+      afterWrite.notify("updated", updated, caller.userId);
+    }
   }
   return { ...(await getTargetDetails(caller, id)), change: result.kind };
 };
@@ -861,10 +888,17 @@ export const getAssigneeOptions = async (caller: Caller) => {
   const active = Array.from(users.values()).filter((u) => u.status === "active" && ["employee", "manager"].includes(u.role));
   const sorted = active.sort((a, b) => fullName(a).localeCompare(fullName(b)));
   const managers = sorted.filter((u) => u.role === "manager");
+  const self = isManager(caller) ? (await userMap([caller.userId])).get(caller.userId) : null;
+  if (self) managers.unshift(self); // a manager's own team comes first
   const teamSizes = await Promise.all(managers.map(async (m) => (await teamMembers(Number(m.id), companyOf(caller))).length - 1));
   return {
     employees: sorted.map((u) => person(u)),
-    teams: managers.map((m, i) => ({ managerId: Number(m.id), label: `${fullName(m)}'s team`, manager: person(m), members: teamSizes[i] })),
+    teams: managers.map((m, i) => ({
+      managerId: Number(m.id),
+      label: self && Number(m.id) === caller.userId ? "My team" : `${fullName(m)}'s team`,
+      own: !!self && Number(m.id) === caller.userId,
+      manager: person(m), members: teamSizes[i],
+    })),
   };
 };
 
@@ -947,10 +981,11 @@ const addMonths = (day: string, n: number) => {
 };
 
 /** The targets of one person, split into current / upcoming / past, plus their recent performance. */
-const personalView = async (userId: number, companyId: number, query: any = {}) => {
+/** withTeams: also the team targets the person leads (a manager's own targets include their team's). */
+const personalView = async (userId: number, companyId: number, query: any = {}, withTeams = false) => {
   const today = istToday();
   const rows: any[] = await sequelize.query(
-    `${SELECT_T} WHERE t."companyId" = :companyId AND t."employeeId" = :userId AND t."status" = 'active' ORDER BY t."startDate" DESC, t."id" DESC LIMIT 500`,
+    `${SELECT_T} WHERE t."companyId" = :companyId AND (t."employeeId" = :userId${withTeams ? ` OR t."teamManagerId" = :userId` : ""}) AND t."status" = 'active' ORDER BY t."startDate" DESC, t."id" DESC LIMIT 500`,
     { replacements: { companyId, userId }, type: QueryTypes.SELECT }
   );
   const all = await serialize(rows.map(normalizeRow), today);
@@ -981,7 +1016,7 @@ const personalView = async (userId: number, companyId: number, query: any = {}) 
 };
 
 /** GET /sales-targets/mine — the caller's own targets (employee app "My Sales Target"; also a manager's own). */
-export const getMine = async (caller: Caller, query: any) => personalView(caller.userId, companyOf(caller), query);
+export const getMine = async (caller: Caller, query: any) => personalView(caller.userId, companyOf(caller), query, isManager(caller));
 
 /** GET /sales-targets/employees/:userId — admin / manager view of one person (profile, targets, orders, trend). */
 export const getEmployeeTargets = async (caller: Caller, userIdRaw: unknown, query: any) => {
@@ -1006,3 +1041,257 @@ export const loadTargets = async (ids: number[], transaction?: Transaction): Pro
 };
 
 export { rangesOverlap };
+
+// ── Team split ───────────────────────────────────────────────────────────
+//
+// A team target can be split between the team's members (spec: "admin gives
+// a team target: split it equally, or the team's manager decides who does
+// how much"). distribution on the team target:
+//   equal    every member gets an equal share as soon as it is set; edits of
+//            the team target re-split it (new members included).
+//   manager  the team's manager (or an admin) enters each member's share;
+//            the shares must add up to the team target.
+// A share is an ordinary employee target (parentTargetId = the team target),
+// so it shows in the member's targets, counts their own sale orders, and is
+// checked for overlaps like any other. Shares can't be edited one by one:
+// they follow the team target (cancel → cancelled, new dates → moved).
+// Members = active employees and managers reporting to the team's manager
+// (the manager owns the team target itself).
+
+export interface SplitChange { created: number[]; updated: number[]; cancelled: number[] }
+const emptyChange = (): SplitChange => ({ created: [], updated: [], cancelled: [] });
+const mergeChange = (a: SplitChange, b: SplitChange) => { a.created.push(...b.created); a.updated.push(...b.updated); a.cancelled.push(...b.cancelled); };
+interface Share { targetAmount: number | null; targetOrderCount: number | null }
+
+export const DISTRIBUTIONS = ["equal", "manager"] as const;
+
+const parseDistribution = (body: any, type: AssignmentType): string | null => {
+  const raw = body?.distribution;
+  if (raw === undefined || raw === null || raw === "" || raw === "none") return null;
+  if (type !== "team") throw new ServiceError("A split is only for a team target", 400, { field: "distribution" });
+  const v = String(raw).toLowerCase();
+  if (!(DISTRIBUTIONS as readonly string[]).includes(v)) throw new ServiceError("distribution must be equal or manager", 400, { field: "distribution" });
+  return v;
+};
+
+/** Who a team target is split between: active employees / managers below the team's manager. */
+export const splitMembers = async (managerId: number, companyId: number, transaction?: Transaction) => {
+  const ids = (await teamMembers(managerId, companyId)).filter((id) => id !== managerId);
+  if (!ids.length) return [] as { id: number; name: string; role: string }[];
+  const rows: any[] = await sequelize.query(
+    `SELECT "id", "firstName", "lastName", "email", "role" FROM "users" WHERE "id" IN (:ids) AND "status" = 'active' AND "role" IN ('employee', 'manager') ORDER BY "id"`,
+    { replacements: { ids }, type: QueryTypes.SELECT, transaction }
+  );
+  return rows.map((r) => ({ id: Number(r.id), name: fullName(r), role: String(r.role) }));
+};
+
+/** n equal shares; the paise / orders left over go one each to the first members. */
+export const equalShares = (parent: Pick<TargetRow, "targetAmount" | "targetOrderCount">, n: number): Share[] => {
+  const paise = parent.targetAmount === null ? null : Math.round(parent.targetAmount * 100);
+  const orders = parent.targetOrderCount;
+  return Array.from({ length: n }, (_, i) => ({
+    targetAmount: paise === null ? null : (Math.floor(paise / n) + (i < paise % n ? 1 : 0)) / 100,
+    targetOrderCount: orders === null ? null : Math.floor(orders / n) + (i < orders % n ? 1 : 0),
+  }));
+};
+
+const sharesOf = async (parentId: number, transaction?: Transaction): Promise<TargetRow[]> => {
+  const rows: any[] = await sequelize.query(`${SELECT_T} WHERE t."parentTargetId" = :parentId AND t."status" = 'active' ORDER BY t."employeeId"`, {
+    replacements: { parentId }, type: QueryTypes.SELECT, transaction,
+  });
+  return rows.map(normalizeRow);
+};
+
+const shareType = (s: Share) => (s.targetAmount !== null && s.targetOrderCount !== null ? "both" : s.targetAmount !== null ? "amount" : "orders");
+
+/**
+ * Makes the team target's active shares exactly \`shares\` (member → share):
+ * creates the missing ones, updates the changed ones (amounts, name, dates),
+ * cancels the rest. Every change is audited on the share.
+ */
+const applyShares = async (parent: TargetRow, shares: Map<number, Share>, actorId: number, transaction: Transaction): Promise<SplitChange> => {
+  const out = emptyChange();
+  const current = await sharesOf(parent.id, transaction);
+  const byMember = new Map(current.map((c) => [c.employeeId!, c]));
+  for (const c of current) {
+    if (shares.has(c.employeeId!) && parent.status === "active") continue;
+    await sequelize.query(`UPDATE "sales_targets" SET "status" = 'cancelled', "updatedBy" = :by, "updatedAt" = NOW() WHERE "id" = :id`, { replacements: { id: c.id, by: actorId }, transaction });
+    await addHistory(c.id, "CANCELLED", snapshot(c), { ...snapshot(c), status: "cancelled" }, actorId, transaction);
+    out.cancelled.push(c.id);
+  }
+  if (parent.status !== "active") return out;
+
+  const names = await userMap(Array.from(shares.keys()));
+  for (const [memberId, share] of Array.from(shares.entries()).sort((a, b) => a[0] - b[0])) {
+    const input: any = {
+      name: parent.name, periodType: parent.periodType, startDate: parent.startDate, endDate: parent.endDate,
+      targetType: shareType(share), targetAmount: share.targetAmount, targetOrderCount: share.targetOrderCount, description: parent.description ?? null,
+    };
+    const existing = byMember.get(memberId);
+    await lockAssignee("employee", memberId, transaction);
+    try {
+      await assertNoOverlap("employee", memberId, input, parent.companyId, transaction, existing?.id);
+    } catch (e: any) {
+      if (e?.meta?.code !== "DUPLICATE_TARGET") throw e;
+      throw new ServiceError(
+        `${fullName(names.get(memberId))} already has an active ${parent.periodType} target in these dates. Cancel it first, or leave them out of the split.`,
+        409, { ...e.meta, code: "MEMBER_HAS_TARGET", memberId }
+      );
+    }
+    if (existing) {
+      const before = snapshot(existing);
+      const after = snapshot({ ...existing, ...input });
+      const changed = SNAPSHOT_FIELDS.filter((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]));
+      if (!changed.length) continue;
+      await sequelize.query(
+        `UPDATE "sales_targets" SET "name" = :name, "periodType" = :periodType, "startDate" = :startDate, "endDate" = :endDate, "targetType" = :targetType,
+                "targetAmount" = :targetAmount, "targetOrderCount" = :targetOrderCount, "description" = :description, "updatedBy" = :by, "updatedAt" = NOW()
+          WHERE "id" = :id`,
+        { replacements: { ...input, by: actorId, id: existing.id }, transaction }
+      );
+      const pick = (o: any) => Object.fromEntries(changed.map((k) => [k, o[k]]));
+      await addHistory(existing.id, "UPDATED", pick(before), pick(after), actorId, transaction);
+      out.updated.push(existing.id);
+    } else {
+      const [row]: any = await sequelize.query(
+        `INSERT INTO "sales_targets" ("companyId", "name", "targetType", "periodType", "startDate", "endDate", "assignmentType", "employeeId", "teamManagerId",
+                                      "targetAmount", "targetOrderCount", "description", "status", "createdBy", "parentTargetId")
+         VALUES (:companyId, :name, :targetType, :periodType, :startDate, :endDate, 'employee', :memberId, NULL,
+                 :targetAmount, :targetOrderCount, :description, 'active', :createdBy, :parentId)
+         RETURNING *`,
+        { replacements: { companyId: parent.companyId, ...input, memberId, createdBy: actorId, parentId: parent.id }, type: QueryTypes.SELECT, transaction }
+      );
+      const t = normalizeRow(row);
+      await addHistory(t.id, "CREATED", null, { ...snapshot(t), parentTargetId: parent.id }, actorId, transaction);
+      out.created.push(t.id);
+    }
+  }
+  return out;
+};
+
+/** "equal": one equal share per current member. */
+const syncEqualSplit = async (parent: TargetRow, actorId: number, transaction: Transaction): Promise<SplitChange> => {
+  const members = await splitMembers(parent.teamManagerId!, parent.companyId, transaction);
+  if (!members.length) throw new ServiceError("This team has no active members to split the target between", 400, { code: "EMPTY_TEAM", field: "teamManagerId" });
+  const shares = equalShares(parent, members.length);
+  return applyShares(parent, new Map(members.map((m, i) => [m.id, shares[i]])), actorId, transaction);
+};
+
+/** After the team target was edited: re-split (equal), or move the manager's shares to the new dates / name. */
+const syncSplitAfterEdit = async (before: TargetRow, after: TargetRow, actorId: number, transaction: Transaction): Promise<SplitChange> => {
+  if (after.assignmentType !== "team" || !after.distribution) return emptyChange();
+  if (before.teamManagerId !== after.teamManagerId) {
+    // Another team: the old team's shares go; "equal" splits for the new team, "manager" waits for its manager.
+    const out = await applyShares(after, new Map(), actorId, transaction);
+    if (after.distribution === "equal") mergeChange(out, await syncEqualSplit(after, actorId, transaction));
+    return out;
+  }
+  if (after.distribution === "equal") return syncEqualSplit(after, actorId, transaction);
+  const keep = new Map<number, Share>();
+  for (const s of await sharesOf(after.id, transaction)) {
+    const share = {
+      targetAmount: after.targetAmount === null ? null : s.targetAmount ?? 0,
+      targetOrderCount: after.targetOrderCount === null ? null : s.targetOrderCount ?? 0,
+    };
+    if ((share.targetAmount ?? 0) > 0 || (share.targetOrderCount ?? 0) > 0) keep.set(s.employeeId!, share);
+  }
+  return applyShares(after, keep, actorId, transaction);
+};
+
+/** Can the caller set the shares of this team target ("manager" split)? The team's manager, the manager who set it, or an admin with update. */
+const canSplit = async (caller: Caller, t: TargetRow) => {
+  if (t.distribution !== "manager" || t.status !== "active" || t.endDate < istToday()) return false;
+  if (isAdmin(caller)) return can(caller, "update");
+  if (isManager(caller)) return t.teamManagerId === caller.userId || t.createdBy === caller.userId;
+  return false;
+};
+
+/** The split as shown on the team target: every member with their share and progress. */
+const splitSummary = async (caller: Caller, parent: TargetRow) => {
+  const [shares, members] = await Promise.all([sharesOf(parent.id), splitMembers(parent.teamManagerId!, parent.companyId)]);
+  const rows = await serialize(shares);
+  const byMember = new Map(rows.map((r: any) => [r.employee?.id, r]));
+  const people = [...members.map((m) => ({ ...m, inTeam: true }))];
+  rows.forEach((r: any) => { if (r.employee && !members.some((m) => m.id === r.employee.id)) people.push({ id: r.employee.id, name: r.employee.name, role: r.employee.role, inTeam: false }); });
+  const sum = (k: "targetAmount" | "targetOrderCount") => shares.reduce((a, s) => a + (s[k] ?? 0), 0);
+  const allocatedAmount = Math.round(sum("targetAmount") * 100) / 100;
+  const allocatedOrders = sum("targetOrderCount");
+  const balanced =
+    (parent.targetAmount === null || Math.round(allocatedAmount * 100) === Math.round(parent.targetAmount * 100)) &&
+    (parent.targetOrderCount === null || allocatedOrders === parent.targetOrderCount);
+  return {
+    distribution: parent.distribution,
+    canSplit: await canSplit(caller, parent),
+    balanced,
+    targetAmount: parent.targetAmount,
+    targetOrderCount: parent.targetOrderCount,
+    allocatedAmount: parent.targetAmount === null ? null : allocatedAmount,
+    allocatedOrders: parent.targetOrderCount === null ? null : allocatedOrders,
+    remainingAmount: parent.targetAmount === null ? null : Math.round((parent.targetAmount - allocatedAmount) * 100) / 100,
+    remainingOrders: parent.targetOrderCount === null ? null : parent.targetOrderCount - allocatedOrders,
+    members: people.map((p) => {
+      const r: any = byMember.get(p.id);
+      return {
+        user: { id: p.id, name: p.name, role: p.role },
+        inTeam: p.inTeam,
+        share: r
+          ? {
+              targetId: r.id, targetAmount: r.targetAmount, targetOrderCount: r.targetOrderCount,
+              achievedAmount: r.achievedAmount, achievedOrders: r.achievedOrders, progressPercent: r.progressPercent,
+              progressStatus: r.progressStatus, statusLabel: r.statusLabel,
+            }
+          : null,
+      };
+    }),
+  };
+};
+
+const shareValue = (v: unknown, label: string, whole: boolean): number => {
+  const n = v === undefined || v === null || v === "" ? 0 : Number(v);
+  if (!Number.isFinite(n) || n < 0 || (whole && !Number.isInteger(n))) throw new ServiceError(`${label} must be ${whole ? "a whole number" : "a number"} of 0 or more`, 400, { field: "allocations" });
+  return whole ? n : Math.round(n * 100) / 100;
+};
+
+/** PUT /sales-targets/:id/split — the manager sets each member's share. Body: { allocations: [{ employeeId, targetAmount?, targetOrderCount? }] } */
+export const saveSplit = async (caller: Caller, id: number, body: any) => {
+  const change = await sequelize.transaction(async (transaction) => {
+    const parent = await findVisibleTarget(caller, id, transaction, true);
+    if (parent.assignmentType !== "team" || parent.distribution !== "manager") throw new ServiceError("This target isn't split by the team's manager", 400, { code: "NOT_MANAGER_SPLIT" });
+    if (parent.status !== "active") throw new ServiceError("This target is cancelled", 400);
+    if (parent.endDate < istToday()) throw new ServiceError("The target period has ended", 400, { code: "TARGET_ENDED" });
+    if (!(await canSplit(caller, parent))) throw new ServiceError("Only the team's manager can split this target", 403);
+    const list = body?.allocations;
+    if (!Array.isArray(list)) throw new ServiceError("allocations must be a list", 400, { field: "allocations" });
+
+    const members = await splitMembers(parent.teamManagerId!, parent.companyId, transaction);
+    const inTeam = new Map(members.map((m) => [m.id, m]));
+    const shares = new Map<number, Share>();
+    for (const a of list) {
+      const memberId = parseId(a?.employeeId, "employeeId");
+      if (!inTeam.has(memberId)) throw new ServiceError("A share can only go to an active member of this team", 400, { code: "NOT_IN_TEAM", memberId });
+      if (shares.has(memberId)) throw new ServiceError("Each member can appear only once", 400, { code: "DUPLICATE_MEMBER", memberId });
+      const share = {
+        targetAmount: parent.targetAmount === null ? null : shareValue(a?.targetAmount, "Amount", false),
+        targetOrderCount: parent.targetOrderCount === null ? null : shareValue(a?.targetOrderCount, "Orders", true),
+      };
+      if ((share.targetAmount ?? 0) > 0 || (share.targetOrderCount ?? 0) > 0) shares.set(memberId, share);
+    }
+    const all = Array.from(shares.values());
+    const paise = all.reduce((s, x) => s + Math.round((x.targetAmount ?? 0) * 100), 0);
+    const orders = all.reduce((s, x) => s + (x.targetOrderCount ?? 0), 0);
+    const rupees = (p: number) => `₹${(p / 100).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
+    if (parent.targetAmount !== null && paise !== Math.round(parent.targetAmount * 100)) {
+      throw new ServiceError(`The shares add up to ${rupees(paise)}; they must add up to the team target of ${rupees(Math.round(parent.targetAmount * 100))}`, 400, { code: "SPLIT_NOT_BALANCED", field: "allocations" });
+    }
+    if (parent.targetOrderCount !== null && orders !== parent.targetOrderCount) {
+      throw new ServiceError(`The shares add up to ${orders} orders; they must add up to the team target of ${parent.targetOrderCount}`, 400, { code: "SPLIT_NOT_BALANCED", field: "allocations" });
+    }
+    const out = await applyShares(parent, shares, caller.userId, transaction);
+    await addHistory(parent.id, "SPLIT", null, { shares: Array.from(shares.entries()).map(([employeeId, s]) => ({ employeeId, ...s })) }, caller.userId, transaction);
+    return out;
+  });
+  afterWrite.recalc([...change.created, ...change.updated, ...change.cancelled]);
+  afterWrite.notify("assigned", change.created, caller.userId);
+  afterWrite.notify("updated", change.updated, caller.userId);
+  return { ...(await getTargetDetails(caller, id)), change };
+};

@@ -117,6 +117,8 @@ curl "$BASE/api/sales-targets/mine?group=week" -H "Authorization: Bearer $TOKEN"
 
 ---
 
+**Manager:** `/sales-targets/mine` also returns the team targets the manager leads (`assignmentType: "team"`, `team.label`). Show them with a "Team" tag: they count the whole team's orders. `performance` and `recentOrders` stay the manager's own sales.
+
 ## 4. The Target object (used everywhere)
 
 ```bash
@@ -384,6 +386,16 @@ curl -X PATCH $BASE/api/sales-targets/94 -H "Authorization: Bearer $TOKEN" -H "C
 Validation errors are 400, with `message` and `data.field` (`name`, `targetAmount`, `targetOrderCount`, `startDate`, `endDate`, `period`, `employeeIds`, `teamManagerId`). Highlight that field.
 
 ---
+
+## 11a. Team split (team targets)
+
+A team target may be split between the team's members (`distribution` on the Target: `equal`, `manager` or `null`).
+
+- **Member's share:** an ordinary target in `/sales-targets/mine` with `parentTarget: { id, name }`. Show "Your share of the team target <name>". `permissions.canEdit` is false.
+- **Team target (manager):** `GET /sales-targets/:id` returns `split`: `distribution`, `canSplit`, `balanced`, `allocatedAmount` / `remainingAmount`, `allocatedOrders` / `remainingOrders`, `members[]` (`user`, `inTeam`, `share` with progress or `null`).
+- **"Manager decides":** when `split.canSplit` is true, show a Split button. Send `PUT /sales-targets/:id/split` with `{ "allocations": [{ "employeeId": 5, "targetAmount": 50000, "targetOrderCount": 4 }] }`. The shares must add up to the team target (400 `SPLIT_NOT_BALANCED`); 0 = no share.
+
+The manager gets a "New sales target for your team" notification ending "Decide how much each team member does."; members get one for their share.
 
 ## 12. Notifications
 

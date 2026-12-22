@@ -107,6 +107,8 @@ router.patch("/sales-targets/:id", ...gate("update"), handle(async (req, res) =>
 }));
 router.get("/sales-targets/:id/history", ...gate("view"), handle(async (req, res) => send(res, 200, "Target history", await Service.getTargetHistory(callerOf(req), idOf(req)))));
 router.get("/sales-targets/:id/orders", ...gate("view"), handle(async (req, res) => send(res, 200, "Target orders", await Service.getTargetOrders(callerOf(req), idOf(req), req.query))));
+// Team split set by the manager: the team's manager (or an admin with update); checked in the service.
+router.put("/sales-targets/:id/split", ...gate("view"), handle(async (req, res) => send(res, 200, "Team split saved", await Service.saveSplit(callerOf(req), idOf(req), req.body))));
 router.post("/sales-targets/:id/recalculate", ...gate("update"), handle(async (req, res) => {
   const caller = callerOf(req);
   if (Service.isEmployee(caller)) throw new ServiceError("Employees can't recalculate targets", 403);
