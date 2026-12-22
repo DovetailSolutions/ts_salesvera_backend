@@ -9,9 +9,13 @@ import { ServiceError } from "../shared/serviceError";
 // rest of SalesVera. A period is inclusive of both its start and end day.
 // ============================================================
 
-export const PERIOD_TYPES = ["weekly", "monthly", "quarterly", "yearly", "custom"] as const;
+// daily = one IST calendar day; weekly Mon–Sun; monthly calendar month; quarterly
+// FY quarter (Apr–Jun, Jul–Sep, Oct–Dec, Jan–Mar); half_yearly FY half (H1
+// Apr–Sep, H2 Oct–Mar); annual FY Apr–Mar; yearly (legacy) calendar Jan–Dec;
+// custom any dates. All ranges are inclusive IST days.
+export const PERIOD_TYPES = ["daily", "weekly", "monthly", "quarterly", "half_yearly", "annual", "yearly", "custom"] as const;
 export type PeriodType = (typeof PERIOD_TYPES)[number];
-export type TargetType = "amount" | "orders" | "both";
+export type TargetType = "amount" | "orders" | "both" | "quantity" | "multi";
 export type AssignmentType = "employee" | "team";
 
 export const PROGRESS_STATUSES = ["not_started", "in_progress", "on_track", "at_risk", "achieved", "overdue", "cancelled"] as const;
@@ -114,6 +118,38 @@ export const fyQuarterRange = (key: string): { startDate: string; endDate: strin
   return { startDate: `${y}-${pad(firstMonth)}-01`, endDate: `${y}-${pad(lastMonth)}-${pad(lastDayOfMonth(y, lastMonth))}` };
 };
 
+/** FY half "2026-H1" = Apr–Sep 2026, "2026-H2" = Oct 2026–Mar 2027 ("FY2026-H1" accepted). */
+export const fyHalfRange = (key: string): { startDate: string; endDate: string } | null => {
+  const m = /^(?:FY)?(\d{4})-H([12])$/.exec(String(key).trim().toUpperCase());
+  if (!m) return null;
+  const fy = Number(m[1]);
+  return m[2] === "1" ? { startDate: `${fy}-04-01`, endDate: `${fy}-09-30` } : { startDate: `${fy}-10-01`, endDate: `${fy + 1}-03-31` };
+};
+
+/** FY half key of a day. */
+export const fyHalfKey = (day: string): string => {
+  const y = Number(day.slice(0, 4));
+  const m = Number(day.slice(5, 7));
+  const fy = m >= 4 ? y : y - 1;
+  return `${fy}-H${m >= 4 && m <= 9 ? 1 : 2}`;
+};
+
+/** FY "FY2026" (or "2026") = 2026-04-01 .. 2027-03-31. */
+export const fyRange = (key: string): { startDate: string; endDate: string } | null => {
+  const m = /^(?:FY)?(\d{4})$/.exec(String(key).trim().toUpperCase());
+  if (!m) return null;
+  const fy = Number(m[1]);
+  return { startDate: `${fy}-04-01`, endDate: `${fy + 1}-03-31` };
+};
+
+/** FY key ("FY2026") of a day. */
+export const fyKey = (day: string): string => {
+  const y = Number(day.slice(0, 4));
+  return `FY${Number(day.slice(5, 7)) >= 4 ? y : y - 1}`;
+};
+
+const fyLabel = (fy: number) => `FY ${fy}-${String(fy + 1).slice(2)}`;
+
 /** The financial-year quarter key ("2026-Q3") a day falls in. */
 export const fyQuarterKey = (day: string): string => {
   const y = Number(day.slice(0, 4));
@@ -147,12 +183,27 @@ export const periodLabelOf = (periodType: string, startDate: string, endDate: st
     }
   }
   if (periodType === "yearly" && startDate.slice(5) === "01-01" && endDate === `${startDate.slice(0, 4)}-12-31`) return startDate.slice(0, 4);
+  if (periodType === "daily" && startDate === endDate) return dayLabel(startDate);
+  if (periodType === "half_yearly") {
+    const k = fyHalfKey(startDate);
+    const r = fyHalfRange(k);
+    if (r && r.startDate === startDate && r.endDate === endDate) {
+      return `H${k.slice(-1)} ${fyLabel(Number(k.slice(0, 4)))} (${MONTHS[Number(startDate.slice(5, 7)) - 1]} ${startDate.slice(0, 4)}–${MONTHS[Number(endDate.slice(5, 7)) - 1]} ${endDate.slice(0, 4)})`;
+    }
+  }
+  if (periodType === "annual") {
+    const r = fyRange(fyKey(startDate));
+    if (r && r.startDate === startDate && r.endDate === endDate) return `${fyLabel(Number(startDate.slice(0, 4)))} (Apr ${startDate.slice(0, 4)}–Mar ${endDate.slice(0, 4)})`;
+  }
   return range;
 };
 
 /** The period key of a target's dates ("2026-W51", "2026-12", "2026-Q3", "2026"), or null for custom. */
 export const periodKeyOf = (periodType: string, startDate: string): string | null =>
-  periodType === "weekly" ? isoWeekKey(startDate)
+  periodType === "daily" ? startDate
+    : periodType === "weekly" ? isoWeekKey(startDate)
+    : periodType === "half_yearly" ? fyHalfKey(startDate)
+    : periodType === "annual" ? fyKey(startDate)
     : periodType === "monthly" ? startDate.slice(0, 7)
     : periodType === "quarterly" ? fyQuarterKey(startDate)
     : periodType === "yearly" ? startDate.slice(0, 4)
@@ -168,6 +219,17 @@ export const periodKeyOf = (periodType: string, startDate: string): string | nul
  */
 export const periodRange = (periodType: PeriodType, key: unknown): { startDate: string; endDate: string } => {
   const k = String(key ?? "").trim().toUpperCase();
+  if (periodType === "daily") return { startDate: parseDay(k, "period"), endDate: parseDay(k, "period") };
+  if (periodType === "half_yearly") {
+    const r = fyHalfRange(k);
+    if (!r) throw new ServiceError("period must look like 2026-H1 for a half-yearly target (FY: H1 = Apr–Sep, H2 = Oct–Mar)", 400, { field: "period" });
+    return r;
+  }
+  if (periodType === "annual") {
+    const r = fyRange(k);
+    if (!r) throw new ServiceError("period must look like FY2026 for an annual target (Apr 2026–Mar 2027)", 400, { field: "period" });
+    return r;
+  }
   if (periodType === "weekly") {
     const r = isoWeekRange(k);
     if (!r) throw new ServiceError("period must look like 2026-W51 for a weekly target", 400, { field: "period" });
@@ -206,6 +268,7 @@ export interface TargetInput {
   targetType: TargetType;
   targetAmount: number | null;
   targetOrderCount: number | null;
+  targetQuantity?: number | null; // product targets: units of the selected products
   description: string | null;
 }
 
@@ -217,6 +280,16 @@ const parseMoney = (v: unknown): number | null => {
   if (n > MAX_AMOUNT) throw new ServiceError("Target amount is too large", 400, { field: "targetAmount" });
   const r = round2(n);
   return r === 0 ? null : r; // 0 = this target does not measure sales amount
+};
+
+const parseQuantity = (v: unknown): number | null => {
+  if (v === undefined || v === null || v === "") return null;
+  const n = Number(v);
+  if (!Number.isFinite(n)) throw new ServiceError("Target quantity must be a number", 400, { field: "targetQuantity" });
+  if (n < 0) throw new ServiceError("Target quantity cannot be negative", 400, { field: "targetQuantity" });
+  if (n > MAX_ORDERS * 1000) throw new ServiceError("Target quantity is too large", 400, { field: "targetQuantity" });
+  const r = Math.round(n * 1000) / 1000;
+  return r === 0 ? null : r;
 };
 
 const parseCount = (v: unknown): number | null => {
@@ -243,7 +316,7 @@ export const parseTargetInput = (body: any, current?: TargetInput): TargetInput 
   if (name.length > 150) throw new ServiceError("Target name can be at most 150 characters", 400, { field: "name" });
 
   const periodType = (has("periodType") ? String(b.periodType ?? "").trim().toLowerCase() : current?.periodType ?? "") as PeriodType;
-  if (!PERIOD_TYPES.includes(periodType)) throw new ServiceError("periodType must be weekly, monthly, quarterly, yearly or custom", 400, { field: "periodType" });
+  if (!PERIOD_TYPES.includes(periodType)) throw new ServiceError(`periodType must be one of ${PERIOD_TYPES.join(", ")}`, 400, { field: "periodType" });
 
   let startDate: string;
   let endDate: string;
@@ -264,19 +337,27 @@ export const parseTargetInput = (body: any, current?: TargetInput): TargetInput 
   if (periodType === "weekly" && (new Date(`${startDate}T00:00:00Z`).getUTCDay() !== 1 || daysInclusive(startDate, endDate) !== 7)) {
     throw new ServiceError("A weekly target runs Monday to Sunday", 400, { field: "startDate" });
   }
+  if (periodType === "daily" && startDate !== endDate) throw new ServiceError("A daily target is one day: startDate and endDate must be the same", 400, { field: "endDate" });
+  const exact = periodType === "half_yearly" ? fyHalfRange(fyHalfKey(startDate)) : periodType === "annual" ? fyRange(fyKey(startDate)) : null;
+  if (exact && (exact.startDate !== startDate || exact.endDate !== endDate)) {
+    throw new ServiceError(`A ${periodType === "annual" ? "financial-year (Apr–Mar)" : "half-year (Apr–Sep or Oct–Mar)"} target must use its exact dates (${exact.startDate} to ${exact.endDate})`, 400, { field: "startDate" });
+  }
   if (daysInclusive(startDate, endDate) > MAX_SPAN_DAYS) throw new ServiceError("A target period can be at most 3 years", 400, { field: "endDate" });
 
   const targetAmount = has("targetAmount") ? parseMoney(b.targetAmount) : current?.targetAmount ?? null;
   const targetOrderCount = has("targetOrderCount") ? parseCount(b.targetOrderCount) : current?.targetOrderCount ?? null;
-  if (targetAmount === null && targetOrderCount === null) {
-    throw new ServiceError("Set a target sales amount, a target order count, or both", 400, { field: "targetAmount" });
+  const targetQuantity = has("targetQuantity") ? parseQuantity(b.targetQuantity) : current?.targetQuantity ?? null;
+  if (targetAmount === null && targetOrderCount === null && targetQuantity === null) {
+    throw new ServiceError("Set a target sales amount, a target order count or a target quantity (more than 0)", 400, { field: "targetAmount" });
   }
-  const targetType: TargetType = targetAmount !== null && targetOrderCount !== null ? "both" : targetAmount !== null ? "amount" : "orders";
+  const targetType: TargetType = targetQuantity !== null
+    ? targetAmount === null && targetOrderCount === null ? "quantity" : "multi"
+    : targetAmount !== null && targetOrderCount !== null ? "both" : targetAmount !== null ? "amount" : "orders";
 
   const rawDesc = has("description") ? b.description : current?.description;
   const description = rawDesc === undefined || rawDesc === null ? null : String(rawDesc).trim().slice(0, 2000) || null;
 
-  return { name, periodType, startDate, endDate, targetType, targetAmount, targetOrderCount, description };
+  return { name, periodType, startDate, endDate, targetType, targetAmount, targetOrderCount, targetQuantity, description };
 };
 
 // ── Achievement & status ─────────────────────────────────────────────────
@@ -288,6 +369,9 @@ export interface Progress {
   achievedOrders: number;
   remainingOrders: number | null;
   orderPercent: number | null;
+  achievedQuantity: number;
+  remainingQuantity: number | null;
+  quantityPercent: number | null;
   progressPercent: number; // the weaker of the measured metrics, used for status
   expectedPercent: number; // share of the period elapsed
   daysTotal: number;
@@ -295,6 +379,9 @@ export interface Progress {
   daysRemaining: number;
   status: ProgressStatus;
   statusLabel: string;
+  lifecycleStatus: "UPCOMING" | "ACTIVE" | "CLOSED" | "CANCELLED";
+  outcome: "NOT_STARTED" | "IN_PROGRESS" | "ACHIEVED" | "MISSED" | "CANCELLED";
+  band: "red" | "amber" | "green";
 }
 
 /**
@@ -304,8 +391,8 @@ export interface Progress {
  * metric reaches 100%.
  */
 export const computeProgress = (
-  target: { targetAmount: number | null; targetOrderCount: number | null; startDate: string; endDate: string; status?: string },
-  achieved: { amount: number; orders: number },
+  target: { targetAmount: number | null; targetOrderCount: number | null; targetQuantity?: number | null; startDate: string; endDate: string; status?: string },
+  achieved: { amount: number; orders: number; quantity?: number },
   today: string = istToday()
 ): Progress => {
   const tAmt = target.targetAmount === null || target.targetAmount === undefined ? null : Number(target.targetAmount) || null;
@@ -315,7 +402,10 @@ export const computeProgress = (
 
   const amountPercent = tAmt ? round2((achievedAmount / tAmt) * 100) : null;
   const orderPercent = tOrd ? round2((achievedOrders / tOrd) * 100) : null;
-  const measured = [amountPercent, orderPercent].filter((p): p is number => p !== null);
+  const tQty = target.targetQuantity === null || target.targetQuantity === undefined ? null : Number(target.targetQuantity) || null;
+  const achievedQuantity = Math.round(Math.max(0, Number(achieved.quantity) || 0) * 1000) / 1000;
+  const quantityPercent = tQty ? round2((achievedQuantity / tQty) * 100) : null;
+  const measured = [amountPercent, orderPercent, quantityPercent].filter((p): p is number => p !== null);
   const progressPercent = measured.length ? Math.min(...measured) : 0;
 
   const daysTotal = daysInclusive(target.startDate, target.endDate);
@@ -340,6 +430,9 @@ export const computeProgress = (
     achievedOrders,
     remainingOrders: tOrd === null ? null : Math.max(tOrd - achievedOrders, 0),
     orderPercent,
+    achievedQuantity,
+    remainingQuantity: tQty === null ? null : Math.round(Math.max(tQty - achievedQuantity, 0) * 1000) / 1000,
+    quantityPercent,
     progressPercent,
     expectedPercent,
     daysTotal,
@@ -347,5 +440,9 @@ export const computeProgress = (
     daysRemaining,
     status,
     statusLabel: STATUS_LABELS[status],
+    // Lifecycle follows the calendar at once (no cron needed): a target is CLOSED the day after its end date.
+    lifecycleStatus: target.status === "cancelled" ? "CANCELLED" : today < target.startDate ? "UPCOMING" : today > target.endDate ? "CLOSED" : "ACTIVE",
+    outcome: target.status === "cancelled" ? "CANCELLED" : isAchieved ? "ACHIEVED" : today < target.startDate ? "NOT_STARTED" : today > target.endDate ? "MISSED" : "IN_PROGRESS",
+    band: progressPercent >= 100 ? "green" : progressPercent >= 50 ? "amber" : "red",
   };
 };

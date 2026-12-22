@@ -23,3 +23,23 @@ export function orderValueSql(alias: string): string {
  * deleted orders never are.
  */
 export const QUALIFYING_ORDER_STATUSES = ["accepted"] as const;
+
+/**
+ * NET sales of the sale order aliased `alias`: pre-GST, after line discounts
+ * AND the order discount — the Sales Target / Incentive definition (same
+ * formula as salesTarget.math orderNet, which is unit-tested):
+ *   subTotal − ROUND(overallDiscount × subTotal ÷ (subTotal + cgst + sgst + igst), 2)
+ * The order discount is taken off the GST-inclusive total by the sale order
+ * form, so only its pre-GST share comes off here. No subTotal (very old or
+ * imported rows) → totalValue (an estimate). Leads' "Order Value" keeps
+ * orderValueSql.
+ */
+export function orderNetSql(alias: string): string {
+  const doc = `COALESCE(${alias}."quotation"::jsonb->'quotation', ${alias}."quotation"::jsonb)`;
+  const n = (k: string) => `(CASE WHEN (${doc}->>'${k}') ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (${doc}->>'${k}')::numeric ELSE 0 END)`;
+  const hasSub = `((${doc}->>'subTotal') ~ '^-?[0-9]+(\\.[0-9]+)?$')`;
+  const gst = `(${n("cgst")} + ${n("sgst")} + ${n("igst")})`;
+  const share = `(CASE WHEN ${n("overallDiscount")} > 0 AND (${n("subTotal")} + ${gst}) > 0
+                       THEN ROUND(${n("overallDiscount")} * ${n("subTotal")} / (${n("subTotal")} + ${gst}), 2) ELSE 0 END)`;
+  return `(CASE WHEN ${hasSub} THEN GREATEST(${n("subTotal")} - ${share}, 0) ELSE ${orderValueSql(alias)} END)`;
+}

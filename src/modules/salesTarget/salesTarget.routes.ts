@@ -6,6 +6,8 @@ import { ServiceError } from "../shared/serviceError";
 import * as Service from "./salesTarget.service";
 import * as Reports from "./salesTarget.reports";
 import { recalculateTarget, initSalesTargets } from "./salesTarget.ledger";
+import * as Extras from "./salesTarget.extras";
+import * as Incentives from "./salesTarget.incentives";
 
 // ============================================================
 // Sales Target Management — mounted on BOTH /api (mobile) and /admin (web)
@@ -28,6 +30,19 @@ import { recalculateTarget, initSalesTargets } from "./salesTarget.ledger";
 //   GET    /sales-targets/:id/history         audit trail
 //   GET    /sales-targets/:id/orders          the qualifying sale orders
 //   POST   /sales-targets/:id/recalculate     rebuild the contribution ledger (idempotent; needs update)
+//
+// v2 (migration 0077) — see docs/sales-incentives-mobile-api.md:
+//   GET    /sales-targets/options/products    company inventory items for product targets
+//   GET    /sales-targets/dashboard/hierarchy owner → manager → employee view
+//   POST   /sales-targets/bulk/preview        validate rows (nothing saved)
+//   POST   /sales-targets/bulk/commit         { idempotencyKey, mode atomic|valid_only, rows }
+//   GET    /sales-targets/bulk/:batchId       stored per-row result
+//   GET    /sales-targets/eligibility         who is marked for sales
+//   PATCH  /sales-targets/eligibility/:userId { isSalesEligible } (admin)
+//   GET    /sales-targets/:id/series          ?granularity=daily|weekly|monthly
+//   GET    /incentives/mine | /incentives/rules | /incentives/rules/:id | /incentives/statement(s) | /incentives/months
+//   POST   /incentives/rules[/preview] | /incentives/rules/:id/publish | /incentives/rules/:id/cancel
+//   PATCH  /incentives/rules/:id (drafts)  · POST /incentives/months/:month/finalize (admin)
 //
 // Every route: JWT → role / company gate → permission
 // (sales-target:view | create | update | export). Visibility of each row is
@@ -91,6 +106,33 @@ router.get("/sales-targets/export", ...gate("export"), handle(async (req, res) =
   res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
   res.status(200).send(buffer);
 }));
+// v2 static routes (before /:id).
+const open = [tokenCheck, access]; // incentive permissions are checked in the service (view / view_team / manage)
+router.get("/sales-targets/options/products", ...gate("create"), handle(async (req, res) => send(res, 200, "Products", await Extras.productOptions(callerOf(req), req.query))));
+router.get("/sales-targets/dashboard/hierarchy", ...gate("view"), handle(async (req, res) => send(res, 200, "Team hierarchy", await Extras.hierarchyDashboard(callerOf(req), req.query))));
+router.post("/sales-targets/bulk/preview", ...gate("create"), handle(async (req, res) => send(res, 200, "Bulk preview", await Extras.bulkPreview(callerOf(req), req.body ?? {}))));
+router.post("/sales-targets/bulk/commit", ...gate("create"), handle(async (req, res) => {
+  const r = await Extras.bulkCommit(callerOf(req), req.body ?? {});
+  send(res, r.replayed ? 200 : 201, r.replayed ? "Already committed (same idempotencyKey)" : `${r.summary.targets} targets created`, r);
+}));
+router.get("/sales-targets/bulk/:batchId", ...gate("create"), handle(async (req, res) => send(res, 200, "Bulk result", await Extras.bulkResult(callerOf(req), String(req.params.batchId)))));
+router.get("/sales-targets/eligibility", ...gate("view"), handle(async (req, res) => send(res, 200, "Sales eligibility", await Extras.listEligibility(callerOf(req)))));
+router.patch("/sales-targets/eligibility/:userId", ...gate("update"), handle(async (req, res) =>
+  send(res, 200, "Sales eligibility updated", await Extras.setEligibility(callerOf(req), Service.parseId(req.params.userId, "userId"), req.body ?? {}))));
+
+router.get("/incentives/mine", ...open, handle(async (req, res) => send(res, 200, "My incentives", await Incentives.getMyIncentives(callerOf(req)))));
+router.get("/incentives/statement", ...open, handle(async (req, res) => send(res, 200, "Incentive statement", await Incentives.getStatement(callerOf(req), req.query))));
+router.get("/incentives/statements", ...open, handle(async (req, res) => send(res, 200, "Incentive statements", await Incentives.listStatements(callerOf(req), req.query))));
+router.get("/incentives/months", ...open, handle(async (req, res) => send(res, 200, "Incentive months", await Incentives.listMonths(callerOf(req)))));
+router.post("/incentives/months/:month/finalize", ...open, handle(async (req, res) => send(res, 200, "Month finalised", await Incentives.finalizeMonth(callerOf(req), String(req.params.month)))));
+router.get("/incentives/rules", ...open, handle(async (req, res) => send(res, 200, "Incentive rules", await Incentives.listRules(callerOf(req), req.query))));
+router.post("/incentives/rules/preview", ...open, handle(async (req, res) => send(res, 200, "Rule preview", await Incentives.previewRule(callerOf(req), req.body ?? {}))));
+router.post("/incentives/rules", ...open, handle(async (req, res) => send(res, 201, "Incentive rule saved", await Incentives.createRule(callerOf(req), req.body ?? {}))));
+router.get("/incentives/rules/:id", ...open, handle(async (req, res) => send(res, 200, "Incentive rule", await Incentives.getRule(callerOf(req), idOf(req)))));
+router.patch("/incentives/rules/:id", ...open, handle(async (req, res) => send(res, 200, "Incentive rule updated", await Incentives.updateRule(callerOf(req), idOf(req), req.body ?? {}))));
+router.post("/incentives/rules/:id/publish", ...open, handle(async (req, res) => send(res, 200, "Incentive rule published", await Incentives.publishRule(callerOf(req), idOf(req)))));
+router.post("/incentives/rules/:id/cancel", ...open, handle(async (req, res) => send(res, 200, "Incentive rule cancelled", await Incentives.cancelRule(callerOf(req), idOf(req), req.body ?? {}))));
+
 router.get("/sales-targets/employees/:userId", ...gate("view"), handle(async (req, res) =>
   send(res, 200, "Employee targets", await Service.getEmployeeTargets(callerOf(req), req.params.userId, req.query))));
 
@@ -105,6 +147,7 @@ router.patch("/sales-targets/:id", ...gate("update"), handle(async (req, res) =>
   const r = await Service.updateTarget(callerOf(req), idOf(req), req.body ?? {});
   send(res, 200, r.change === "cancelled" ? "Target cancelled" : r.change === "unchanged" ? "Nothing changed" : "Target updated", r);
 }));
+router.get("/sales-targets/:id/series", ...gate("view"), handle(async (req, res) => send(res, 200, "Achievement series", await Extras.targetSeries(callerOf(req), idOf(req), req.query))));
 router.get("/sales-targets/:id/history", ...gate("view"), handle(async (req, res) => send(res, 200, "Target history", await Service.getTargetHistory(callerOf(req), idOf(req)))));
 router.get("/sales-targets/:id/orders", ...gate("view"), handle(async (req, res) => send(res, 200, "Target orders", await Service.getTargetOrders(callerOf(req), idOf(req), req.query))));
 // Team split set by the manager: the team's manager (or an admin with update); checked in the service.

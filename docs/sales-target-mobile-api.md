@@ -393,7 +393,7 @@ A team target may be split between the team's members (`distribution` on the Tar
 
 - **Member's share:** an ordinary target in `/sales-targets/mine` with `parentTarget: { id, name }`. Show "Your share of the team target <name>". `permissions.canEdit` is false.
 - **Team target (manager):** `GET /sales-targets/:id` returns `split`: `distribution`, `canSplit`, `balanced`, `allocatedAmount` / `remainingAmount`, `allocatedOrders` / `remainingOrders`, `members[]` (`user`, `inTeam`, `share` with progress or `null`).
-- **"Manager decides":** when `split.canSplit` is true, show a Split button. Send `PUT /sales-targets/:id/split` with `{ "allocations": [{ "employeeId": 5, "targetAmount": 50000, "targetOrderCount": 4 }] }`. The shares must add up to the team target (400 `SPLIT_NOT_BALANCED`); 0 = no share.
+- **"Manager decides":** when `split.canSplit` is true, show a Split button. Send `PUT /sales-targets/:id/split` with `{ "allocations": [{ "employeeId": 5, "targetAmount": 50000, "targetOrderCount": 4 }] }`. The shares may add up to the whole team target (full split) or to less (partial split — the rest stays with the team, unassigned), but never more (400 `SPLIT_OVER_TARGET`); 0 = no share. `split.splitState` is `none` / `partial` / `full` (`balanced` = full).
 
 The manager gets a "New sales target for your team" notification ending "Decide how much each team member does."; members get one for their share.
 

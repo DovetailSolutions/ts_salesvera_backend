@@ -3,7 +3,7 @@ import { QueryTypes } from "sequelize";
 import { sequelize } from "../../config/dbConnection";
 import { userHasPermission } from "../../config/checkPermission";
 import { ServiceError } from "../shared/serviceError";
-import { orderValueSql } from "../shared/saleOrderValue";
+import { orderNetSql as orderValueSql } from "../shared/saleOrderValue"; // net, pre-GST (see saleOrderValue)
 import { daysInclusive, istToday, periodLabelOf } from "./salesTarget.rules";
 import {
   Caller, CLOSED_DAY_SQL, DEDUCTED_ORDER_SQL, ELIGIBLE_ORDER_SQL, ListFilters, ORDER_DAY_SQL, SALES_DEFINITION, TargetRow, companyOf, findTargets, fullName, isEmployee, isManager,
@@ -57,6 +57,9 @@ const windowOf = (query: any) => {
   if (/^\d{4}-W\d{1,2}$/.test(p)) derivedType = "weekly";
   else if (/^(FY)?\d{4}-Q[1-4]$/.test(p)) derivedType = "quarterly";
   else if (/^\d{4}$/.test(p)) derivedType = "yearly";
+  else if (/^(FY)?\d{4}-H[12]$/.test(p)) derivedType = "half_yearly";
+  else if (/^FY\d{4}$/.test(p)) derivedType = "annual";
+  else if (/^\d{4}-\d{2}-\d{2}$/.test(p)) derivedType = "daily";
   if (!from || !to) {
     from = from ?? `${today.slice(0, 7)}-01`;
     to = to ?? monthEnd(today.slice(0, 7));
