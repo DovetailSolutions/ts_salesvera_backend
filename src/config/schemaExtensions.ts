@@ -312,3 +312,42 @@ export const ensureTallyMastersSchema = async (sequelize: Sequelize): Promise<vo
   console.log("Tally masters schema ensured (tally_masters table with UNIQUE (user_id, company_guid, master_type, tally_guid))");
 };
 
+
+// ============================================================
+// Document Collection (brochures, price lists, catalogs, policies…) —
+// modules/document. One row per uploaded file, scoped by companyId; the
+// file itself lives in DigitalOcean Spaces (fileKey) and is streamed back
+// through GET /documents/:id/download. Idempotent, runs on every boot —
+// no migration file needed.
+// ============================================================
+export const ensureDocumentsSchema = async (sequelize: Sequelize): Promise<void> => {
+  await sequelize.query(`
+    CREATE TABLE IF NOT EXISTS "company_documents" (
+      "id" SERIAL PRIMARY KEY,
+      "companyId" INTEGER NOT NULL,
+      "title" VARCHAR(200) NOT NULL,
+      "description" TEXT,
+      "category" VARCHAR(40) NOT NULL DEFAULT 'other',
+      "fileUrl" TEXT NOT NULL,
+      "fileKey" TEXT NOT NULL,
+      "fileName" VARCHAR(255) NOT NULL,
+      "mimeType" VARCHAR(150) NOT NULL,
+      "fileSize" INTEGER NOT NULL,
+      "isActive" BOOLEAN NOT NULL DEFAULT TRUE,
+      "uploadedBy" INTEGER REFERENCES "users"("id") ON DELETE SET NULL,
+      "createdAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+
+  await sequelize.query(`
+    CREATE INDEX IF NOT EXISTS "company_documents_company_active_category_idx"
+      ON "company_documents" ("companyId", "isActive", "category");
+  `);
+  await sequelize.query(`
+    CREATE INDEX IF NOT EXISTS "company_documents_company_created_idx"
+      ON "company_documents" ("companyId", "createdAt" DESC);
+  `);
+
+  console.log("Document collection schema ensured (company_documents)");
+};

@@ -32,6 +32,7 @@ const SOURCE_ALIASES: Record<string, LeadSource> = {
   call: "call", phone: "call",
   visit: "visit",
   other: "other",
+  qr_scan: "qr_scan", qr: "qr_scan", qrscan: "qr_scan",
 };
 
 export const SOURCE_LABELS: Record<LeadSource, string> = {
@@ -40,6 +41,7 @@ export const SOURCE_LABELS: Record<LeadSource, string> = {
   call: "Call",
   visit: "Visit",
   other: "Other",
+  qr_scan: "QR scan",
 };
 
 export const STATUS_LABELS: Record<LeadStatus, string> = {

@@ -16,6 +16,8 @@ import { JWT_SECRET } from "./env";
 //   register         20 / hour per IP
 //   contact form     10 / hour per IP
 //   refresh token    60 / 15 min per IP
+//   digital card     page 120 / 5 min per IP; contact form 10 / hour per IP
+//                    and 60 / hour per card
 //   whole API        1000 / 5 min per signed-in user (by user, not IP —
 //                    a whole office shares one IP), 300 / 5 min per IP
 //                    for calls without a valid token
@@ -108,6 +110,23 @@ export const contactLimiter = limiter({
   windowMin: 60, max: 10,
   key: (r) => `contact:${ipOf(r)}`,
   message: "Too many messages sent.",
+});
+// Public digital card pages (/card/<code>, modules/digitalCard): no login, so per IP.
+export const cardViewLimiter = limiter({
+  windowMin: 5, max: 120,
+  key: (r) => `card-view:${ipOf(r)}`,
+  message: "Too many requests.",
+});
+export const cardContactLimiter = limiter({
+  windowMin: 60, max: 10,
+  key: (r) => `card-contact:${ipOf(r)}`,
+  message: "Too many contacts shared.",
+});
+// …and per card, so one card can't be flooded from many IPs.
+export const cardContactPerCardLimiter = limiter({
+  windowMin: 60, max: 60,
+  key: (r) => `card-contact-card:${String((r.params as any)?.code ?? "")}`,
+  message: "This card has received too many contacts.",
 });
 export const refreshLimiter = limiter({
   windowMin: 15, max: 60,

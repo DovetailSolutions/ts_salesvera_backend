@@ -128,7 +128,7 @@ curl $BASE/api/sales-targets/94 -H "Authorization: Bearer $TOKEN"
 ```json
 {
   "id": 94,
-  "name": "December sales target",
+  "name": "December Sales Target",
   "periodType": "monthly",                 // weekly | monthly | quarterly | yearly | custom
   "periodKey": "2026-12",                  // 2026-W51 · 2026-12 · 2026-Q3 (financial year) · 2026 · null for custom
   "periodLabel": "Dec 2026",               // show this: "14–20 Dec 2026", "Q3 FY 2026-27 (Oct–Dec 2026)", "2026"
@@ -366,7 +366,7 @@ curl $BASE/api/sales-targets/options/assignees -H "Authorization: Bearer $TOKEN"
 
 # Create: one target per selected employee (all or nothing)
 curl -X POST $BASE/api/sales-targets -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{
-  "name": "December sales target",
+  "name": "December Sales Target",
   "periodType": "monthly", "period": "2026-12",          # weekly → "2026-W51", quarterly → "2026-Q3" (FY), yearly → "2026", custom → startDate + endDate
   "targetAmount": 75000, "targetOrderCount": 3,          # at least one > 0; leave one out to not measure it
   "assignmentType": "employee", "employeeIds": [5, 53],  # or "assignmentType": "team", "teamManagerId": 4

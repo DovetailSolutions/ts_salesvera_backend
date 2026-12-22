@@ -1289,9 +1289,10 @@ export const connectDB = async () => {
     // await sequelize.sync({ alter: true });
 
     // 5️⃣ Seed RBAC permissions table (idempotent — safe every boot)
-    const { seedPermissions, backfillManagerSalePersonPermissions } = await import("./seedPermissions");
+    const { seedPermissions, backfillManagerSalePersonPermissions, backfillDocumentPermissions } = await import("./seedPermissions");
     await seedPermissions();
     await backfillManagerSalePersonPermissions();
+    await backfillDocumentPermissions();
 
   } catch (err) {
     console.error("❌ DB error:", err);

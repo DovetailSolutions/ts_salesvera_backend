@@ -72,6 +72,7 @@ const getCompanyOrgUserIds = async (userData: JwtPayload): Promise<number[]> => 
   return Array.from(new Set([callerId, ...ids]));
 };
 import { getISTDateString, formatISTTime } from "../../modules/shared/dateUtils";
+import { notifyMeetingScheduled } from "../../modules/meeting/meetingNotification";
 import { getJobPersonalDetails } from "../../modules/shared/jobPersonalDetails";
 import { leadsEnabledOrFalse } from "../../modules/lead/lead.access";
 import { buildCelebrations } from "../../modules/birthday/celebrationInfo";
@@ -1110,6 +1111,18 @@ export const CreateMeeting = async (
       await MeetingImage.bulkCreate(images, { transaction });
     }
     await transaction.commit();
+
+    // Self-scheduled meeting: remind the employee (in-app + push). Only after
+    // commit, and not awaited, so it never affects the response.
+    if (status === "scheduled" && validScheduledTime) {
+      void notifyMeetingScheduled({
+        meetingId: meeting.id,
+        employeeId: Number(finalUserId),
+        schedulerId: Number(finalUserId),
+        meetingUserId: meetingContactUser?.id,
+        scheduledTime: validScheduledTime,
+      });
+    }
 
     createSuccess(res, "Meeting successfully created", meeting);
   } catch (error) {
@@ -4545,8 +4558,20 @@ export const UpdateDeviceToken = async (req: Request, res: Response): Promise<vo
     const existing = await Device.findOne({
       where: { [Op.or]: [{ deviceToken }, ...(deviceId ? [{ deviceId }] : [])] },
     });
-    if (existing) await existing.update(fields);
-    else await Device.create(fields);
+    const row = existing ? await existing.update(fields) : await Device.create(fields);
+
+    // Older rows for this same phone (same token, or same deviceId with an
+    // old token) stay active otherwise, and each one gets its own copy of
+    // every push — the "chat notification arrives twice" bug.
+    await Device.update(
+      { isActive: false },
+      {
+        where: {
+          id: { [Op.ne]: (row as any).id },
+          [Op.or]: [{ deviceToken }, ...(deviceId ? [{ deviceId }] : [])],
+        },
+      }
+    );
 
     createSuccess(res, "Device token updated");
   } catch (error) {

@@ -73,7 +73,7 @@ const notifyChange = async (kind: "assigned" | "updated", ids: number[], actorId
     const extra = t.distribution === "manager" && kind === "assigned" ? " Decide how much each team member does." : t.parentTargetId ? " (your share of the team target)" : "";
     await send(
       t, who, kind, `${kind}:${new Date(t.updatedAt).getTime()}`,
-      kind === "assigned" ? `New sales target${forTeam}` : `Your sales target was updated`,
+      kind === "assigned" ? `New Sales Target${forTeam}` : `Your Sales Target was updated`,
       `${t.name}: ${describe(t)}${extra}`,
       actorId
     );
