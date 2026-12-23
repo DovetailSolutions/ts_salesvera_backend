@@ -628,7 +628,8 @@ export const getTargetDetails = async (caller: Caller, id: number) => {
   const [row] = await serialize([target]);
   const perms = await editRights(caller, target);
   const split = target.assignmentType === "team" && target.distribution ? await splitSummary(caller, target) : null;
-  return { ...row, permissions: perms, split, definition: SALES_DEFINITION };
+  const canHandOff = !(await handOffBlock(caller, target));
+  return { ...row, permissions: { ...perms, canHandOff }, split, definition: SALES_DEFINITION };
 };
 
 /**
@@ -825,9 +826,14 @@ export const addHistory = (targetId: number, action: string, prev: any, next: an
   );
 
 /** Hooks filled in by salesTarget.ledger.ts (kept out of here to avoid an import cycle). */
-export const afterWrite: { recalc: (ids: number[]) => void; notify: (kind: "assigned" | "updated", ids: number[], actorId: number) => void } = {
+export const afterWrite: {
+  recalc: (ids: number[]) => void;
+  notify: (kind: "assigned" | "updated", ids: number[], actorId: number) => void;
+  handedOff: (targetId: number, actorId: number, members: number, given: { amount: number | null; orders: number | null }) => void;
+} = {
   recalc: () => {},
   notify: () => {},
+  handedOff: () => {},
 };
 
 /** One target to insert: who, which period / goals, which product basis. */
@@ -1352,7 +1358,17 @@ const shareType = (s: Share) => (s.targetAmount !== null && s.targetOrderCount !
  * creates the missing ones, updates the changed ones (amounts, name, dates),
  * cancels the rest. Every change is audited on the share.
  */
-const applyShares = async (parent: TargetRow, shares: Map<number, Share>, actorId: number, transaction: Transaction): Promise<SplitChange> => {
+const applyShares = async (parent: TargetRow, wanted: Map<number, Share>, actorId: number, transaction: Transaction): Promise<SplitChange> => {
+  // A goal of 0 in a share is no goal (null), and a share with nothing left is no share:
+  // e.g. 5 orders split equally between 42 members → 5 shares of 1 order, not 37 targets of 0.
+  const shares = new Map<number, Share>();
+  for (const [memberId, w] of wanted) {
+    const share = {
+      targetAmount: w.targetAmount !== null && w.targetAmount > 0 ? w.targetAmount : null,
+      targetOrderCount: w.targetOrderCount !== null && w.targetOrderCount > 0 ? w.targetOrderCount : null,
+    };
+    if (share.targetAmount !== null || share.targetOrderCount !== null) shares.set(memberId, share);
+  }
   const out = emptyChange();
   const current = await sharesOf(parent.id, transaction);
   const byMember = new Map(current.map((c) => [c.employeeId!, c]));
@@ -1543,4 +1559,163 @@ export const saveSplit = async (caller: Caller, id: number, body: any) => {
   afterWrite.notify("assigned", change.created, caller.userId);
   afterWrite.notify("updated", change.updated, caller.userId);
   return { ...(await getTargetDetails(caller, id)), change };
+};
+
+// ── Give part of my target to my team ("hand-off") ─────────────────────────
+// A manager can pass part of their OWN personal target to members of their
+// team: each chosen member gets a new personal target for the same period
+// (their own orders count on it, like any target), and the manager's target
+// goes down by the same amount / orders. The total stays the same — the work
+// moves, it isn't removed. The manager always keeps part of it (a target
+// can't become 0). Allowed while the target runs, on an overall (not
+// product-wise) target. The member must not already have an active target of
+// the same period type in those dates (one target per period type, as
+// always). Audited on the manager's target (HANDED_OFF); whoever set the
+// target (usually the admin) is notified, and each member gets "New target".
+
+const HANDOFF_SCOPE_MSG = "Only the manager whose own target it is can give part of it to their team";
+
+/** Why a hand-off isn't possible on this target, or null. */
+const handOffBlock = async (caller: Caller, t: TargetRow): Promise<string | null> => {
+  if (!isManager(caller) || t.assignmentType !== "employee" || t.employeeId !== caller.userId) return HANDOFF_SCOPE_MSG;
+  if (t.parentTargetId) return "This is a share of a team target; it follows the team target";
+  if (t.status !== "active") return "This target is cancelled";
+  if (t.endDate < istToday()) return "The target period has ended";
+  if (t.scope === "product") return "Product-wise targets can't be given to the team yet";
+  if (t.targetAmount === null && t.targetOrderCount === null) return "This target has no amount or order goal to give";
+  if (!(await can(caller, "create"))) return "You don't have 'sales-target:create' permission";
+  return null;
+};
+
+/** The team members a part could go to, each with the target that would block it (same period type, overlapping dates). */
+const handOffMembers = async (caller: Caller, t: TargetRow) => {
+  const companyId = companyOf(caller);
+  const ids = (await peopleInScope(caller)).filter((id) => id !== caller.userId);
+  if (!ids.length) return [];
+  const users: any[] = await sequelize.query(
+    `SELECT u."id", u."firstName", u."lastName", u."email", u."role", u."employeeCode" AS "code"
+       FROM "users" u WHERE u."id" IN (:ids) AND u."status" = 'active' AND u."role" IN ('employee', 'manager') AND ${ELIGIBLE_SQL}
+      ORDER BY u."firstName", u."lastName"`,
+    { replacements: { ids }, type: QueryTypes.SELECT }
+  );
+  if (!users.length) return [];
+  const busy: any[] = await sequelize.query(
+    `SELECT DISTINCT ON ("employeeId") "employeeId", "id", "name" FROM "sales_targets"
+      WHERE "companyId" = :companyId AND "employeeId" IN (:ids) AND "status" = 'active' AND "periodType" = :periodType AND "productKey" = ''
+        AND "startDate" <= :endDate AND "endDate" >= :startDate
+      ORDER BY "employeeId", "id"`,
+    { replacements: { companyId, ids: users.map((u) => u.id), periodType: t.periodType, startDate: t.startDate, endDate: t.endDate }, type: QueryTypes.SELECT }
+  );
+  const byUser = new Map(busy.map((b) => [Number(b.employeeId), { id: Number(b.id), name: b.name }]));
+  return users.map((u) => ({
+    user: { id: Number(u.id), name: fullName(u), email: u.email, role: u.role, employeeCode: u.code ?? null },
+    existingTarget: byUser.get(Number(u.id)) ?? null,
+  }));
+};
+
+/** GET /sales-targets/:id/hand-off — can I give part of this target, how much at most, and to whom. */
+export const getHandOff = async (caller: Caller, id: number) => {
+  const t = await findVisibleTarget(caller, id);
+  const blocked = await handOffBlock(caller, t);
+  return {
+    canHandOff: !blocked,
+    reason: blocked,
+    targetAmount: t.targetAmount,
+    targetOrderCount: t.targetOrderCount,
+    // You keep at least ₹0.01 / 1 order of each goal the target has.
+    maxAmount: t.targetAmount === null ? null : Math.max(0, Math.round(t.targetAmount * 100 - 1) / 100),
+    maxOrders: t.targetOrderCount === null ? null : Math.max(0, t.targetOrderCount - 1),
+    members: blocked ? [] : await handOffMembers(caller, t),
+  };
+};
+
+/**
+ * POST /sales-targets/:id/hand-off
+ * { allocations: [{ employeeId, targetAmount?, targetOrderCount? }], note? }
+ */
+export const handOffTarget = async (caller: Caller, id: number, body: any) => {
+  const list: any[] = Array.isArray(body?.allocations) ? body.allocations : [];
+  if (!list.length) throw new ServiceError("Choose at least one team member and how much they take", 400, { field: "allocations" });
+  if (list.length > 200) throw new ServiceError("At most 200 members at a time", 400, { field: "allocations" });
+  const note = body?.note == null ? null : String(body.note).trim().slice(0, 500) || null;
+
+  const result = await sequelize.transaction(async (transaction) => {
+    const source = await findVisibleTarget(caller, id, transaction, true);
+    const blocked = await handOffBlock(caller, source);
+    if (blocked) throw new ServiceError(blocked, blocked === HANDOFF_SCOPE_MSG ? 403 : 400, { code: "HANDOFF_NOT_ALLOWED" });
+
+    // Parse the parts: only the goals this target has; each part needs something.
+    const parts = new Map<number, { targetAmount: number | null; targetOrderCount: number | null }>();
+    for (const a of list) {
+      const memberId = parseId(a?.employeeId, "employeeId");
+      if (parts.has(memberId)) throw new ServiceError("Each member can appear only once", 400, { code: "DUPLICATE_MEMBER", memberId });
+      const part = {
+        targetAmount: source.targetAmount === null ? null : shareValue(a?.targetAmount, "Amount", false),
+        targetOrderCount: source.targetOrderCount === null ? null : shareValue(a?.targetOrderCount, "Orders", true),
+      };
+      if (!((part.targetAmount ?? 0) > 0 || (part.targetOrderCount ?? 0) > 0)) continue; // 0 = this member gets nothing
+      parts.set(memberId, part);
+    }
+    if (!parts.size) throw new ServiceError("Give an amount or orders to at least one member", 400, { field: "allocations" });
+
+    const paise = Array.from(parts.values()).reduce((s, p) => s + Math.round((p.targetAmount ?? 0) * 100), 0);
+    const orders = Array.from(parts.values()).reduce((s, p) => s + (p.targetOrderCount ?? 0), 0);
+    const rupees = (p: number) => `₹${(p / 100).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
+    if (source.targetAmount !== null && paise >= Math.round(source.targetAmount * 100)) {
+      throw new ServiceError(`You give ${rupees(paise)} but your target is ${rupees(Math.round(source.targetAmount * 100))}. Keep part of it yourself — give less than your target.`, 400, { code: "HANDOFF_TOO_MUCH", field: "allocations" });
+    }
+    if (source.targetOrderCount !== null && orders >= source.targetOrderCount) {
+      throw new ServiceError(`You give ${orders} orders but your target is ${source.targetOrderCount}. Keep at least 1 order yourself — give fewer than your target.`, 400, { code: "HANDOFF_TOO_MUCH", field: "allocations" });
+    }
+
+    // Members: active people of my team (same check as creating a target for them).
+    const assignees = await resolveAssignees(caller, { assignmentType: "employee", employeeIds: Array.from(parts.keys()) });
+    await assertEligible(assignees);
+    const companyId = companyOf(caller);
+    const me = fullName(await sequelize.query(`SELECT "firstName", "lastName", "email" FROM "users" WHERE "id" = :id`, { replacements: { id: caller.userId }, type: QueryTypes.SELECT, transaction }).then((r: any[]) => r[0] ?? {}));
+    const created: { employeeId: number; targetId: number; targetAmount: number | null; targetOrderCount: number | null }[] = [];
+    for (const a of [...assignees].sort((x, y) => x.id - y.id)) {
+      const part = parts.get(a.id)!;
+      const amount = part.targetAmount && part.targetAmount > 0 ? part.targetAmount : null;
+      const count = part.targetOrderCount && part.targetOrderCount > 0 ? part.targetOrderCount : null;
+      const input: TargetInput = {
+        name: source.name,
+        periodType: source.periodType as any,
+        startDate: source.startDate,
+        endDate: source.endDate,
+        targetType: amount !== null && count !== null ? "both" : amount !== null ? "amount" : "orders",
+        targetAmount: amount,
+        targetOrderCount: count,
+        description: `Given by ${me} from their target "${source.name}".${note ? ` ${note}` : ""}`,
+      };
+      try {
+        const t = await insertPlanned(caller, companyId, { assignee: a, input, scope: "overall", productMode: null, productIds: [], quantityUnit: null }, null, null, transaction);
+        created.push({ employeeId: a.id, targetId: t.id, targetAmount: amount, targetOrderCount: count });
+      } catch (e: any) {
+        if (e instanceof ServiceError && e.meta?.code === "DUPLICATE_TARGET") {
+          throw new ServiceError(`${fullName(a.user)} already has a ${source.periodType} target in these dates ("${(e.message.match(/\("([^"]+)"/) || [])[1] ?? "another target"}"). Choose someone else, or change that target.`, 409, { ...e.meta, code: "DUPLICATE_TARGET", memberId: a.id });
+        }
+        throw e;
+      }
+    }
+
+    // My target goes down by what I gave (the total stays the same).
+    const next = {
+      targetAmount: source.targetAmount === null ? null : Math.round(source.targetAmount * 100 - paise) / 100,
+      targetOrderCount: source.targetOrderCount === null ? null : source.targetOrderCount - orders,
+    };
+    // Every goal stays above 0 (checked above), so the target type doesn't change.
+    await sequelize.query(
+      `UPDATE "sales_targets" SET "targetAmount" = :targetAmount, "targetOrderCount" = :targetOrderCount, "updatedBy" = :by, "updatedAt" = NOW() WHERE "id" = :id`,
+      { replacements: { ...next, by: caller.userId, id }, transaction }
+    );
+    await addHistory(id, "HANDED_OFF", { targetAmount: source.targetAmount, targetOrderCount: source.targetOrderCount }, { ...next, given: created, note }, caller.userId, transaction);
+    return { source, created, given: { amount: source.targetAmount === null ? null : paise / 100, orders: source.targetOrderCount === null ? null : orders } };
+  });
+
+  const newIds = result.created.map((c) => c.targetId);
+  afterWrite.recalc([id, ...newIds]);
+  afterWrite.notify("assigned", newIds, caller.userId);
+  afterWrite.handedOff(id, caller.userId, result.created.length, result.given);
+  return { ...(await getTargetDetails(caller, id)), handOff: { given: result.given, targets: result.created } };
 };

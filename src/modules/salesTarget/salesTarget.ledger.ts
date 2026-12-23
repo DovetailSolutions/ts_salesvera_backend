@@ -83,6 +83,20 @@ const notifyChange = async (kind: "assigned" | "updated", ids: number[], actorId
   }
 };
 
+/** A manager gave part of their own target to their team: tell whoever set it (usually the admin). */
+const notifyHandedOff = async (targetId: number, actorId: number, members: number, given: { amount: number | null; orders: number | null }) => {
+  const [t] = await loadTargets([targetId]);
+  if (!t || !t.createdBy || t.createdBy === actorId) return;
+  const what = [given.amount !== null ? money(given.amount) : null, given.orders !== null ? `${given.orders} orders` : null].filter(Boolean).join(" + ");
+  const name = await nameOf(actorId);
+  await send(
+    t, t.createdBy, "handed_off", `handed_off:${new Date(t.updatedAt).getTime()}`,
+    "Sales target shared with the team",
+    `${name} gave ${what} of "${t.name}" to ${members} team member${members === 1 ? "" : "s"}. Their own target is now ${describe(t)}.`,
+    actorId
+  );
+};
+
 /** Achieved: the assignee, their manager, and whoever set the target — each once. */
 const notifyAchieved = async (t: TargetRow) => {
   const who = assigneeIdOf(t);
@@ -258,6 +272,9 @@ export const initSalesTargets = () => {
   afterWrite.recalc = scheduleRecalc;
   afterWrite.notify = (kind, ids, actorId) => {
     notifyChange(kind, ids, actorId).catch((e) => console.error(`${TAG} notify failed:`, e?.message || e));
+  };
+  afterWrite.handedOff = (targetId, actorId, members, given) => {
+    notifyHandedOff(targetId, actorId, members, given).catch((e) => console.error(`${TAG} hand-off notify failed:`, e?.message || e));
   };
   (Quotations as any).addHook("afterCreate", "salesTargetCreate", onOrderChange);
   (Quotations as any).addHook("afterUpdate", "salesTargetUpdate", onOrderChange);
