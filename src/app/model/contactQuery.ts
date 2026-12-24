@@ -1,4 +1,5 @@
 import { Model, DataTypes, Sequelize, Optional } from "sequelize";
+import { lowercaseEmail } from "./emailCase";
 
 interface ContactQueryAttributes {
   id: number;
@@ -42,6 +43,7 @@ export class ContactQuery
         email: {
           type: DataTypes.STRING,
           allowNull: false,
+          set: lowercaseEmail("email"),
         },
         companyName: {
           type: DataTypes.STRING,

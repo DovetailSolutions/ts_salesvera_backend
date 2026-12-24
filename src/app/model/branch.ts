@@ -1,4 +1,5 @@
 import { Sequelize, DataTypes, Model, Optional } from "sequelize";
+import { lowercaseEmail } from "./emailCase";
 
 interface BranchAttributes {
   id: number;
@@ -125,6 +126,7 @@ export const BranchModel = (sequelize: Sequelize) => {
       branchEmail: {
         type: DataTypes.STRING,
         allowNull: true,
+        set: lowercaseEmail("branchEmail"),
         // validate: {
         //   isEmail: true,
         // },

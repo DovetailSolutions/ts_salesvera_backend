@@ -1,4 +1,5 @@
 import { Sequelize, DataTypes, Model } from "sequelize";
+import { lowercaseEmail } from "./emailCase";
 
 export class MeetingUser extends Model {
   public id!: number;
@@ -42,6 +43,7 @@ export const UserModel = (sequelize: Sequelize) => {
       email: {
         type: DataTypes.STRING,
         allowNull: true,
+        set: lowercaseEmail("email"),
       },
 
       mobile: {

@@ -1,4 +1,5 @@
 import { Sequelize, DataTypes, Model, Optional } from "sequelize";
+import { lowercaseEmail } from "./emailCase";
 
 // ============================================================
 // employee_extra_details — one row per user (PK = userId), holding the
@@ -138,7 +139,7 @@ export class EmployeeExtraDetails
         userId: { type: DataTypes.INTEGER, primaryKey: true, allowNull: false },
         companyId: { type: DataTypes.INTEGER, allowNull: true },
         countryCode: { type: DataTypes.TEXT, allowNull: true },
-        personalEmail: { type: DataTypes.TEXT, allowNull: true },
+        personalEmail: { type: DataTypes.TEXT, allowNull: true, set: lowercaseEmail("personalEmail") },
         officialEmail: { type: DataTypes.TEXT, allowNull: true },
         dateOfJoining: { type: DataTypes.DATEONLY, allowNull: true },
         employeeIdExternal: { type: DataTypes.TEXT, allowNull: true },

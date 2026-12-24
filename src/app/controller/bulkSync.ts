@@ -1,6 +1,6 @@
 import { Request, Response } from "express-serve-static-core";
 import { JwtPayload } from "jsonwebtoken";
-import { Op } from "sequelize";
+import { Op, fn, col, where as sqlWhere } from "sequelize";
 import {
   Invoices,
   Quotations,
@@ -376,13 +376,14 @@ export const bulkClients = async (
 
     const guids = valid.map((r) => r.tallyGuid || r.guid).filter(Boolean);
     const mobiles = valid.map((r) => r.mobile || r.phone).filter(Boolean);
-    const emails = valid.map((r) => r.email).filter(Boolean);
+    // Emails match case-insensitively (stored lowercase now; older rows may have capitals).
+    const emails = valid.map((r) => String(r.email || "").trim().toLowerCase()).filter(Boolean);
 
     // One query to find all matching clients
     const orClauses: any[] = [];
     if (guids.length) orClauses.push({ tallyGuid: { [Op.in]: guids } });
     if (mobiles.length) orClauses.push({ mobile: { [Op.in]: mobiles } });
-    if (emails.length) orClauses.push({ email: { [Op.in]: emails } });
+    if (emails.length) orClauses.push(sqlWhere(fn("lower", col("email")), { [Op.in]: emails }));
 
     const existingRows = await MeetingUser.findAll({
       where: { userId: Number(userId), [Op.or]: orClauses },
@@ -395,7 +396,7 @@ export const bulkClients = async (
     for (const row of existingRows) {
       if ((row as any).tallyGuid) byGuid.set((row as any).tallyGuid, row);
       if ((row as any).mobile) byMobile.set((row as any).mobile, row);
-      if ((row as any).email) byEmail.set((row as any).email, row);
+      if ((row as any).email) byEmail.set(String((row as any).email).trim().toLowerCase(), row);
     }
 
     const toCreate: Record<string, any>[] = [];
@@ -404,7 +405,7 @@ export const bulkClients = async (
     for (const record of valid) {
       const tallyGuid = record.tallyGuid || record.guid || "";
       const mobile = record.mobile || record.phone || "";
-      const email = record.email || "";
+      const email = String(record.email || "").trim().toLowerCase();
       const ex =
         (tallyGuid && byGuid.get(tallyGuid)) ||
         (mobile && byMobile.get(mobile)) ||

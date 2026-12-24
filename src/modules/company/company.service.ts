@@ -8,6 +8,9 @@ import * as CompanyRepo from "./company.repository";
 import * as SetupTracking from "../setupTracking/setupTracking.service";
 import * as SubscriptionLimit from "../subscription/subscriptionLimit.service";
 
+import { normalizeWebsite } from "./company.website";
+export { normalizeWebsite };
+
 // ============================================================
 // Company service — validation + orchestration. Byte-for-byte port of the
 // previous addCompany/getCompany/getCompanyById/updateCompany/
@@ -43,7 +46,8 @@ export const addCompany = async (userId: number, role: any, body: any) => {
   if (!companyPhone || companyPhone.length < 8) throw new ServiceError("Valid company phone is required");
   if (gst && gst.length !== 15) throw new ServiceError("GST must be 15 characters");
   if (pan && pan.length !== 10) throw new ServiceError("PAN must be 10 characters");
-  if (website && !/^https?:\/\/.+/.test(website)) throw new ServiceError("Website must be a valid URL");
+  const websiteUrl = normalizeWebsite(website);
+  if (websiteUrl === null) throw new ServiceError("Website must be a valid address, like www.example.com");
   if (bankIfsc && !/^[A-Z]{4}0[A-Z0-9]{6}$/.test(bankIfsc)) throw new ServiceError("Invalid IFSC code");
   if (upiId && !/^[\w.-]+@[\w.-]+$/.test(upiId)) throw new ServiceError("Invalid UPI ID");
 
@@ -84,7 +88,7 @@ export const addCompany = async (userId: number, role: any, body: any) => {
     targetUserId ? Number(targetUserId) : null,
     () => CompanyRepo.createCompany({
       companyName, legalName, registrationNo, gst, pan, industry, companySize,
-      website, companyEmail, companyPhone, city, timezone, currency,
+      website: websiteUrl, companyEmail, companyPhone, city, timezone, currency,
       bankAccountHolder, bankName, bankAccountNumber, bankIfsc, bankBranchName,
       bankAccountType, bankMicr, upiId, state, country, zipcode,
       payrollCycle, lateMarkAfter, autoHalfDayAfter,
@@ -207,6 +211,13 @@ export const updateCompany = async (id: string, userId: number, body: any, role?
   if (!company) throw new ServiceError("Company not found");
 
   const payload = { ...body };
+  // A website that isn't being changed is left as saved (older rows may not
+  // pass today's check); a new one is checked and cleaned up.
+  if (payload.website !== undefined && String(payload.website ?? "").trim() !== String((company as any).website ?? "").trim()) {
+    const websiteUrl = normalizeWebsite(payload.website);
+    if (websiteUrl === null) throw new ServiceError("Website must be a valid address, like www.example.com");
+    payload.website = websiteUrl;
+  }
   if (typeof payload.companyWorkingDays === "string") {
     try { payload.companyWorkingDays = JSON.parse(payload.companyWorkingDays); } catch {}
   }
