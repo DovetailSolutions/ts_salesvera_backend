@@ -85,3 +85,23 @@ Validation errors return 400 with `data.field`. Out-of-scope requests return 403
   * **E** manager and employee scope, id tampering
   * **F** achievement from real orders: draft, accept, team, idempotent, cancel, reject, notifications
   * **G** dashboard, reports, export and mobile routes
+
+## Team split (equal / manager decides)
+
+When a team target is created, `distribution` decides how it is shared out between the team's members (active employees and managers reporting to the team's manager; the manager owns the team target itself):
+
+| `distribution` | What happens |
+|---|---|
+| `equal` | Every member gets an equal share at once. Paise / orders left over go one each to the first members, so the shares always add up exactly. Editing the team target re-splits it. |
+| `manager` | No shares yet. The team's manager is notified and sets each member's share with `PUT /sales-targets/:id/split`. The shares can add up to the whole team target or to less (partial split), never more. |
+| omitted | Not split (as before). |
+
+A share is an ordinary employee target with `parentTargetId` = the team target: it shows in the member's targets (web and app), counts their own sale orders and is checked for overlaps like any other. Shares can't be edited or cancelled one by one; they follow the team target (cancelled with it, moved to its new dates). If a member already has an active target of that period type in those dates, the split is refused (409 `MEMBER_HAS_TARGET`) and nothing is saved.
+
+`PUT /sales-targets/:id/split` (team's manager, the manager who set it, or an admin with update):
+
+```json
+{ "allocations": [ { "employeeId": 5, "targetAmount": 50000, "targetOrderCount": 4 }, { "employeeId": 12, "targetAmount": 40000, "targetOrderCount": 2 } ] }
+```
+
+A member left at 0 gets no share (an existing one is cancelled). Full or partial split are both allowed (`split.splitState`: none / partial / full); errors: 400 `SPLIT_OVER_TARGET` (shares more than the team target), `NOT_IN_TEAM`, `DUPLICATE_MEMBER`, `TARGET_ENDED`; 403 for anyone else. `GET /sales-targets/:id` of a team target returns `split`: `distribution`, `canSplit`, `balanced`, allocated / remaining totals and `members[]` (each with `share` and its progress, or `null`). A share's details carry `parentTarget: { id, name }`.

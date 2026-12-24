@@ -161,12 +161,16 @@ export const PERMISSION_SEEDS = [
   { module: "lead", action: "export", description: "Export leads to Excel (admin and manager only)" },
 
   // ── Sales Target (modules/salesTarget) — backfilled by migration 0068:
-  // owners/admins all four, managers view + export (create/update for a
-  // manager is an explicit grant), employees view (own target, app only). ─────
+  // owners/admins all four, managers all four for their own team (0076),
+  // employees view (own target, app and web). ─────
   { module: "sales-target", action: "view",   description: "View sales targets and achievement (employees: only their own)" },
   { module: "sales-target", action: "create", description: "Create and assign sales targets (managers: only to their own team)" },
   { module: "sales-target", action: "update", description: "Edit or cancel sales targets (managers: only targets they created)" },
   { module: "sales-target", action: "export", description: "Export sales target reports to Excel" },
+  { module: "sales-target", action: "bulk_assign", description: "Assign targets to many people at once (bulk / spreadsheet)" },
+  { module: "incentive", action: "view", description: "See incentive statements (employees: only their own; managers: their team)" },
+  { module: "incentive", action: "view_team", description: "See the incentive amounts of people in your team (managers) or company (admins)" },
+  { module: "incentive", action: "manage", description: "Create and publish incentive rules and one-day challenges" },
 
   // ── Document Collection (modules/document) — brochures, price lists,
   // catalogs, policies. Existing users are granted these once by
