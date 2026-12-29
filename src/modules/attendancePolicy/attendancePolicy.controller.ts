@@ -3,6 +3,7 @@ import { JwtPayload } from "jsonwebtoken";
 import { createSuccess, badRequest, forbidden } from "../../app/middlewear/errorMessage";
 import { ServiceError } from "../shared/serviceError";
 import * as PolicyService from "./attendancePolicy.service";
+import * as PolicyImpact from "./attendancePolicy.impact";
 
 // ============================================================
 // Attendance policy controller — thin HTTP layer. The caller (id, role,
@@ -22,6 +23,7 @@ const actorOf = (req: Request): PolicyService.PolicyActor => {
 const handleError = (res: Response, error: unknown) => {
   if (error instanceof ServiceError) {
     if (error.status === 403) return forbidden(res, error.message, error.meta ?? {});
+    if (error.status === 404 || error.status === 409) return res.status(error.status).json({ success: false, code: error.status, message: error.message, data: error.meta ?? {} });
     return badRequest(res, error.message, error.meta ?? {});
   }
   console.error("Attendance policy module error:", error);
@@ -41,3 +43,6 @@ const wrap =
 export const getPolicies = wrap("Attendance policies loaded", (req) => PolicyService.getPolicies(actorOf(req)));
 export const savePolicy = wrap("Attendance policy saved", (req) => PolicyService.savePolicy(actorOf(req), req.body));
 export const previewPolicy = wrap("Attendance policy preview", (req) => PolicyService.previewPolicy(actorOf(req), req.body));
+export const cancelPolicy = wrap("Scheduled attendance policy cancelled", (req) => PolicyService.cancelScheduledPolicy(actorOf(req), req.params.id));
+export const followCompany = wrap("Shift now follows the company-wide policy", (req) => PolicyService.followCompanyPolicy(actorOf(req), req.body));
+export const previewImpact = wrap("Attendance policy impact", (req) => PolicyImpact.previewPolicyImpact(actorOf(req), req.body));

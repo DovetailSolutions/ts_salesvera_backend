@@ -130,8 +130,10 @@ export const findAllSubscriptionsPaginated = (params: {
   limit: number;
   offset: number;
   search?: string;
+  userId?: number;
 }) => {
   const userWhere: any = {};
+  if (params.userId) userWhere.id = params.userId;
   if (params.search && params.search.trim()) {
     const s = `%${params.search.trim()}%`;
     userWhere[Op.or] = [

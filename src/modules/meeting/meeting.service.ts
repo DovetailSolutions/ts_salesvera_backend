@@ -229,7 +229,7 @@ const addDays = (d: Date, n: number) => new Date(d.getTime() + n * 86400000);
 // past today. Monday-start calendar week in IST, mirroring the same
 // "Monday-start week containing now" convention already used for the
 // meeting-trend/dashboard-summary range endpoint (user.ts's getSummaryTrend).
-const getISTWeekRange = (now: Date) => {
+export const getISTWeekRange = (now: Date) => {
   const nowIST = new Date(now.getTime() + IST_OFFSET_MS);
   const mondayOffset = (nowIST.getUTCDay() + 6) % 7; // Mon=0 ... Sun=6
   const weekStartIST = new Date(nowIST);

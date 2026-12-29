@@ -1,6 +1,9 @@
 import { Request, Response } from "express";
 import { JwtPayload } from "jsonwebtoken";
-import { createSuccess, badRequest, forbidden } from "../../app/middlewear/errorMessage";
+import { NextFunction } from "express";
+import { createSuccess, badRequest, forbidden, notFound } from "../../app/middlewear/errorMessage";
+import * as InventoryImages from "./inventory.images.service";
+import { assertOwnItem } from "./inventory.catalog.service";
 import { ServiceError } from "../shared/serviceError";
 import * as InventoryBulkService from "./inventory.bulk.service";
 
@@ -28,6 +31,7 @@ const actorOf = (req: Request) => {
 const handleError = (res: Response, error: unknown) => {
   if (error instanceof ServiceError) {
     if (error.status === 403) return forbidden(res, error.message);
+    if (error.status === 404) return notFound(res, error.message);
     // meta carries the row-numbered error report on a refused import.
     return badRequest(res, error.message, error.meta ?? {});
   }
@@ -63,6 +67,35 @@ export const exportItems = async (req: Request, res: Response): Promise<void> =>
     res.setHeader("Access-Control-Expose-Headers", "Content-Disposition, X-Item-Count");
     res.setHeader("X-Item-Count", String(file.count));
     res.send(file.body);
+  } catch (error) {
+    handleError(res, error);
+  }
+};
+
+// Before the photo upload is read: refuse other roles / other companies'
+// items without accepting the files.
+export const checkItemImageAccess = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    await assertOwnItem(actorOf(req), req.params?.id);
+    next();
+  } catch (error) {
+    handleError(res, error);
+  }
+};
+
+export const uploadItemImages = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const result = await InventoryImages.uploadItemImages(actorOf(req), req.params?.id, req.files as Express.Multer.File[] | undefined);
+    createSuccess(res, "Photos added", result);
+  } catch (error) {
+    handleError(res, error);
+  }
+};
+
+export const deleteItemImage = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const result = await InventoryImages.deleteItemImage(actorOf(req), req.params?.id, req.params?.imageId);
+    createSuccess(res, "Photo removed", result);
   } catch (error) {
     handleError(res, error);
   }

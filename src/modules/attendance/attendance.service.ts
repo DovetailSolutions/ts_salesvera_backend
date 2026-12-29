@@ -1,4 +1,4 @@
-import { Op, fn, col } from "sequelize";
+import { Op, fn, col, QueryTypes } from "sequelize";
 import { employeeIdSearchConditions } from "../shared/employeeIdSearch";
 import { dropFellowAdmins, dropDeletedUserIds } from "../shared/userHierarchy";
 import { getObjectFromSpaces, SpacesFile } from "../../config/spaces";
@@ -11,7 +11,9 @@ import { haversineMeters } from "../shared/geo";
 import { checkUserGeoFencing } from "../geoFencing/geoFencing.service";
 import { findEffectiveVehicleAllowanceRateForDate } from "../company/company.service";
 import * as AttendanceRepo from "./attendance.repository";
-import { isValidCoordinate, recordTravelSegment, calculateDrivingDistanceKm, parseDistanceStringToKm, getSalesPersonTravelSummary, getSalesPersonTravelSummaryRange, isPlausibleLeg } from "./travelDistance.service";
+import { isValidCoordinate, recordTravelSegment, calculateDrivingDistanceKm, parseDistanceStringToKm, getSalesPersonTravelSummary, getSalesPersonTravelSummaryRange, isPlausibleLeg, TRAVEL_STATUS, RECALCULABLE_STATUSES, FINAL_ALLOWANCE_STATUSES, isClosedDay as isClosedTravelDay, OPEN_SESSION_STATUSES } from "./travelDistance.service";
+import { resolveCompanyId } from "../../config/tokenCheck";
+import { canRecalculateAfterCorrection, punchOutGpsPredatesLastMeeting } from "./travelCorrection.rules";
 import { resolveAttendanceLocationName } from "./locationName.service";
 import { Attendance, Meeting, MeetingUser, Company, SalesPersonTravelLog, User, Leave, CompanyLeave, EmployeeExtraDetails, EmployeeLeaveTypeBalance, sequelize } from "../../config/dbConnection";
 import * as AttendanceSecurity from "../attendanceSecurity/attendanceSecurity.service";
@@ -233,7 +235,7 @@ export const markAttendancePresent = async (loggedInId: number, callerCompanyId:
     manualReason = `${manualReason} (${takeDays} day${takeDays === 1 ? "" : "s"} from ${leaveTypeRow.leaveName})`;
   }
 
-  return sequelize.transaction(async (t) => {
+  const saved: any = await sequelize.transaction(async (t) => {
     const year = Number(attendanceDate.slice(0, 4));
     const balanceFor = async (companyLeaveId: number) => {
       let row: any = await EmployeeLeaveTypeBalance.findOne({
@@ -271,6 +273,18 @@ export const markAttendancePresent = async (loggedInId: number, callerCompanyId:
     }
     return writeMarkedAttendance(t);
   });
+
+  // FIX: Mark Present closed the day without a travel calculation, so its
+  // distance showed "Not calculated" until an admin ran Recalculate. Same
+  // rule as punch-out: work it out from the saved locations (no meetings →
+  // "No meetings"; no punch-out location → held for approval). Only once the
+  // punch-out time has passed — a "today" mark gets the shift's end time,
+  // which may still be ahead. Never touches a day already final or held.
+  if (isClosedDay(saved)) {
+    const withTravel = await finalizeTravelForAttendanceRow(Number(saved.id), callerCompanyId);
+    if (withTravel) return withTravel;
+  }
+  return saved;
 
   async function writeMarkedAttendance(t: any) {
   if (existing) {
@@ -605,6 +619,9 @@ export const attendanceBook = async (userId: number, callerCompanyId: number | n
     // day's leave/leaveApproved status — lets the UI show "Sick Leave"
     // instead of just the generic "On Leave".
     const leaveTypes: Record<string, { id: number; name: string } | undefined> = {};
+    // Late arrival (first session) / early departure (latest session) the day
+    // was flagged with — so the register can show and filter them.
+    const flags: Record<string, { late?: true; early?: true }> = {};
 
     if (u.Attendances?.length) {
       // A day can hold several punch sessions (one row each); iterate oldest
@@ -622,6 +639,8 @@ export const attendanceBook = async (userId: number, callerCompanyId: number | n
         const day = Number(String(attendance.date).slice(8, 10));
         days[String(day)] = attendance.status ?? "-";
         if (attendance.dayType) dayTypes[String(day)] = attendance.dayType;
+        if (attendance.late) flags[String(day)] = { ...(flags[String(day)] || {}), late: true };
+        if (attendance.earlyDeparture) flags[String(day)] = { ...(flags[String(day)] || {}), early: true };
         if (attendance.leaveType) {
           leaveTypes[String(day)] = { id: attendance.leaveType.id, name: attendance.leaveType.leaveName };
         }
@@ -639,6 +658,7 @@ export const attendanceBook = async (userId: number, callerCompanyId: number | n
       days,
       dayTypes,
       leaveTypes,
+      flags,
     };
   });
 
@@ -1520,7 +1540,17 @@ export const bulkMarkAttendance = async (
   }
 
   // All rows for this upload commit or roll back together (transaction).
-  await AttendanceRepo.saveBulkAttendance(toUpdate, toCreate);
+  const created: any[] = (await AttendanceRepo.saveBulkAttendance(toUpdate, toCreate)) || [];
+
+  // FIX: bulk-marked present/half days never got a travel calculation.
+  // Worked out in the background, one day at a time, so a month-long sheet
+  // doesn't hold up the upload. Same rules as Mark Present above.
+  const travelIds = [...toUpdate, ...created].filter(isClosedDay).map((r) => Number(r.id)).filter(Boolean);
+  if (travelIds.length > 0) {
+    void (async () => {
+      for (const id of travelIds) await finalizeTravelForAttendanceRow(id, companyId ?? null);
+    })().catch((err) => console.error("bulkMarkAttendance travel follow-up failed (non-blocking):", err));
+  }
 
   return {
     // FIX: was assignments.length — that counted every row that reached this
@@ -1536,8 +1566,13 @@ export const bulkMarkAttendance = async (
     skippedWrongShift,
     skippedTooEarly,
     skippedActiveLeave,
+    travelQueued: travelIds.length,
   };
 };
+
+// A day that is punched in and out, with the punch-out already in the past.
+const isClosedDay = (row: any): boolean =>
+  !!row?.punch_in && !!row?.punch_out && new Date(row.punch_out).getTime() <= Date.now();
 
 // ---- Self-service (punch in/out, today, list) ----
 
@@ -2377,16 +2412,12 @@ export const applyTravelSummaryOnPunchOut = async (
   today: string,
   company: { id?: number; vehicleAllowanceRatePerKm?: number | null } | null | undefined
 ) => {
-  if (!isValidCoordinate(attendance.latitude_out, attendance.longitude_out)) {
-    // No usable Attendance-Out location — nothing to measure the closing leg
-    // against. Leave distance/allowance null rather than guessing at 0.
-    attendance.distanceCalculationStatus = "failed";
-    return;
-  }
-
   const startOfDay = new Date(`${today}T00:00:00.000+05:30`);
   const endOfDay = new Date(`${today}T23:59:59.999+05:30`);
 
+  // Meetings first: a day with no completed meeting is "no_meetings" whether
+  // or not the punch-out carried a location (it used to be "failed" when the
+  // location was missing, which read as an error on an ordinary office day).
   const lastMeeting: any = await Meeting.findOne({
     where: {
       userId: finalUserId,
@@ -2397,18 +2428,49 @@ export const applyTravelSummaryOnPunchOut = async (
     order: [["meetingTimeOut", "DESC"]],
   });
 
+  // The rate effective ON `today` (this attendance row's own date) — never
+  // blindly the company's current rate — is what gets locked onto the row.
+  const resolveRate = async () =>
+    company?.id != null
+      ? await findEffectiveVehicleAllowanceRateForDate(company.id, today, finalUserId)
+      : company?.vehicleAllowanceRatePerKm;
+
   if (!lastMeeting) {
-    // No meetings today — the defined journey (Attendance In -> meetings ->
+    // No meetings today — the journey (Attendance In -> meetings ->
     // Attendance Out) never left the starting point in any measurable way.
     attendance.lastMeetingId = null;
     attendance.finalLegDistanceKm = null;
     attendance.totalTravelDistanceKm = 0;
-    attendance.distanceCalculationStatus = "no_meetings";
+    attendance.distanceCalculationStatus = TRAVEL_STATUS.NO_MEETINGS;
   } else {
     attendance.lastMeetingId = lastMeeting.id;
+    const previousTotalKm = parseDistanceStringToKm(lastMeeting.totalDistance);
+
+    // A corrected day keeps its ORIGINAL punch-out GPS; when that was taken
+    // before the last meeting's checkout it isn't where the day ended, so it
+    // is treated like a punch-out without a location (held, not paid).
+    if (
+      attendance.autoPunchedOut ||
+      !isValidCoordinate(attendance.latitude_out, attendance.longitude_out) ||
+      punchOutGpsPredatesLastMeeting(attendance.originalPunchOut, lastMeeting.meetingTimeOut)
+    ) {
+      // Forgotten punch-out (system 23:59 close) or a punch-out without a
+      // location: the meeting legs are real, measured distances, but the
+      // last leg (last meeting -> Attendance Out) can't be measured. Save the
+      // measured part as "partial" and HOLD the allowance (null) until an
+      // admin approves it — a forgotten punch-out must never pay out on its
+      // own. The day's rate is still locked now so approval uses it.
+      attendance.finalLegDistanceKm = null;
+      attendance.totalTravelDistanceKm = Number(previousTotalKm.toFixed(3));
+      attendance.distanceCalculationStatus = TRAVEL_STATUS.PARTIAL;
+      const rate = await resolveRate();
+      attendance.vehicleAllowanceRateApplied = rate ?? null;
+      attendance.vehicleAllowance = null;
+      return;
+    }
 
     if (!isValidCoordinate(lastMeeting.latitude_out, lastMeeting.longitude_out)) {
-      attendance.distanceCalculationStatus = "failed";
+      attendance.distanceCalculationStatus = TRAVEL_STATUS.FAILED;
     } else {
       const result = await calculateDrivingDistanceKm(
         lastMeeting.latitude_out,
@@ -2422,8 +2484,9 @@ export const applyTravelSummaryOnPunchOut = async (
       // means the Attendance-Out (or last meeting's checkout) coordinate is
       // a bad GPS fix, not a real 250km detour — treat it the same as an
       // API failure below rather than saving a number nobody can trust.
-      const elapsedMs = lastMeeting.meetingTimeOut
-        ? attendance.punch_out.getTime() - new Date(lastMeeting.meetingTimeOut).getTime()
+      const punchOutAt = attendance.punch_out ? new Date(attendance.punch_out).getTime() : null;
+      const elapsedMs = lastMeeting.meetingTimeOut && punchOutAt != null
+        ? punchOutAt - new Date(lastMeeting.meetingTimeOut).getTime()
         : null;
       const resultKm = result.success && result.km != null ? result.km : null;
       const plausible = resultKm != null && elapsedMs != null && isPlausibleLeg(resultKm, elapsedMs);
@@ -2435,34 +2498,90 @@ export const applyTravelSummaryOnPunchOut = async (
       }
 
       if (plausible && resultKm != null) {
-        const previousTotalKm = parseDistanceStringToKm(lastMeeting.totalDistance);
         attendance.finalLegDistanceKm = resultKm;
         attendance.totalTravelDistanceKm = Number((previousTotalKm + resultKm).toFixed(3));
-        attendance.distanceCalculationStatus = "calculated";
+        attendance.distanceCalculationStatus = TRAVEL_STATUS.CALCULATED;
       } else {
-        // Per spec: a Google API failure (or an implausible GPS fix) must
-        // never silently become a fake 0km — leave the distance fields
-        // untouched (null) and mark it failed so the admin/self travel view
-        // can show "unavailable" and a retry, rather than a number nobody
-        // can trust.
-        attendance.distanceCalculationStatus = "failed";
+        // A Google API failure (or an implausible GPS fix) must never
+        // silently become a fake 0km — leave the distance fields null and
+        // mark it failed so the views show "Unavailable" and a retry.
+        attendance.finalLegDistanceKm = null;
+        attendance.totalTravelDistanceKm = null;
+        attendance.vehicleAllowance = null;
+        attendance.distanceCalculationStatus = TRAVEL_STATUS.FAILED;
       }
     }
   }
 
-  // The rate effective ON `today` (this attendance row's own date) —
-  // never blindly the company's current rate — is what gets permanently
-  // locked onto the row here. In the common case (punch-out happens same
-  // day) these are the same value; this only matters if this finalization
-  // is ever re-run for a date other than today (e.g. a regularization
-  // reapplying it), where using "today's" rate would misattribute a since-
-  // changed rate to an old day.
-  const rate = company?.id != null
-    ? await findEffectiveVehicleAllowanceRateForDate(company.id, today, finalUserId)
-    : company?.vehicleAllowanceRatePerKm;
+  const rate = await resolveRate();
   if (rate != null && attendance.totalTravelDistanceKm != null) {
     attendance.vehicleAllowanceRateApplied = rate;
     attendance.vehicleAllowance = Number((attendance.totalTravelDistanceKm * rate).toFixed(2));
+  }
+};
+
+// Every column the travel close-out writes — saved with { fields } by callers
+// that run it outside the normal punch-out save (auto punch-out, corrections,
+// recalculation), so nothing else on the row is touched.
+export const TRAVEL_FIELDS = [
+  "lastMeetingId",
+  "finalLegDistanceKm",
+  "totalTravelDistanceKm",
+  "vehicleAllowanceRateApplied",
+  "vehicleAllowance",
+  "distanceCalculationStatus",
+] as const;
+
+// Close out a day's travel for a session that was closed some other way than
+// the employee's own punch-out (auto punch-out, approved correction). Never
+// throws — attendance must not fail because of travel; errors are logged.
+export const finalizeTravelForAttendanceRow = async (
+  attendanceId: number,
+  companyId?: number | null,
+  // An approved correction changed the day's times: a "no_meetings" day saved
+  // at the old punch-out is re-worked too (never a paid or decided day), and
+  // the change is written to attendance_audit_logs.
+  opts: { afterCorrection?: boolean; actorId?: number | null } = {}
+) => {
+  try {
+    const row: any = await Attendance.findByPk(attendanceId);
+    // A missed punch-out closed under "mark absent" has no punch_out but is a
+    // closed day: its travel is worked out the same way (held for approval,
+    // since there is no punch-out location).
+    if (!row || !isClosedTravelDay(row)) return null;
+    const allowed = opts.afterCorrection
+      ? canRecalculateAfterCorrection(row.distanceCalculationStatus)
+      : !row.distanceCalculationStatus || RECALCULABLE_STATUSES.has(row.distanceCalculationStatus);
+    if (!allowed) return row;
+    const before = { status: row.distanceCalculationStatus ?? null, km: row.totalTravelDistanceKm ?? null, allowance: row.vehicleAllowance ?? null };
+    const date = row.date instanceof Date ? row.date.toISOString().slice(0, 10) : String(row.date).slice(0, 10);
+    let cid = companyId ?? null;
+    if (cid == null) {
+      const u: any = await User.findByPk(row.employee_id, { attributes: ["id", "role", "tenantId"] });
+      cid = u ? await resolveCompanyId(Number(u.id), String(u.role), null).catch(() => null) : null;
+    }
+    await applyTravelSummaryOnPunchOut(row, Number(row.employee_id), date, cid != null ? { id: cid } : null);
+    await row.save({ fields: [...TRAVEL_FIELDS] });
+    if (opts.afterCorrection && before.status !== row.distanceCalculationStatus) {
+      AttendanceSecurity.logSecurityEvent({
+        userId: Number(row.employee_id),
+        companyId: cid,
+        actorId: opts.actorId ?? null,
+        eventType: "TRAVEL_RECALCULATED",
+        attendanceId: row.id,
+        message: "Travel re-worked after an approved attendance correction",
+        metadata: {
+          date,
+          reason: "attendance_correction",
+          before,
+          after: { status: row.distanceCalculationStatus, km: row.totalTravelDistanceKm ?? null, allowance: row.vehicleAllowance ?? null },
+        },
+      });
+    }
+    return row;
+  } catch (err) {
+    console.error(`finalizeTravelForAttendanceRow(${attendanceId}) failed (non-blocking):`, err);
+    return null;
   }
 };
 
@@ -2688,4 +2807,347 @@ export const getHolidaysForAttendanceMonth = async (
   }
 
   return [...byDay.values()].sort((a, b) => String(a.holidayDate).localeCompare(String(b.holidayDate)));
+};
+
+// ════════════════════════════════════════════════════════════════════════
+// Field Operations — travel log, recalculation and held-allowance decisions
+// ════════════════════════════════════════════════════════════════════════
+// Scope everywhere: the caller's company-scoped team (same rule as
+// getSalesPersonTravelForAdmin). Writes are admin/owner only (route guard)
+// and every write is recorded in attendance_audit_logs.
+
+const TRAVEL_RANGE_MAX_DAYS = 62;
+const TRAVEL_RECALC_MAX_ROWS = 300;
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+const daysBetween = (from: string, to: string) =>
+  Math.round((new Date(`${to}T00:00:00Z`).getTime() - new Date(`${from}T00:00:00Z`).getTime()) / 86400000) + 1;
+
+const assertTravelRange = (from: string, to: string) => {
+  if (!ISO_DAY.test(from) || !ISO_DAY.test(to)) throw new ServiceError("from and to must be YYYY-MM-DD");
+  if (to < from) throw new ServiceError("'to' must be on or after 'from'");
+  if (daysBetween(from, to) > TRAVEL_RANGE_MAX_DAYS) {
+    throw new ServiceError(`Pick at most ${TRAVEL_RANGE_MAX_DAYS} days at a time`);
+  }
+};
+
+const travelTeamIds = async (loggedInId: number, callerCompanyId: number | null) =>
+  dropFellowAdmins(loggedInId, await getCompanyScopedChildUserIdsFast(loggedInId, callerCompanyId));
+
+const dateOnly = (d: any) => (d instanceof Date ? d.toISOString().slice(0, 10) : String(d).slice(0, 10));
+
+// What a day's status means on screen. Stored values pass through; a
+// missing one is "not_calculated" (closed day) or "in_progress" (open day).
+const normalizedTravelStatus = (row: any): string =>
+  row?.distanceCalculationStatus || (isClosedTravelDay(row) ? "not_calculated" : "in_progress");
+
+// Day-level travel facts for a person-day row (shared by the log and totals).
+const travelDayFacts = (row: any) => {
+  const status = normalizedTravelStatus(row);
+  const km = row?.totalTravelDistanceKm != null ? Number(row.totalTravelDistanceKm) : null;
+  const rate = row?.vehicleAllowanceRateApplied != null ? Number(row.vehicleAllowanceRateApplied) : null;
+  const isFinal = FINAL_ALLOWANCE_STATUSES.has(status);
+  const isHeld = status === TRAVEL_STATUS.PARTIAL;
+  return {
+    status,
+    distanceKm: isFinal || isHeld ? km : null,
+    rate,
+    allowance: isFinal ? Number(row?.vehicleAllowance ?? 0) : null,
+    heldAllowance: isHeld && km != null && rate != null ? Number((km * rate).toFixed(2)) : null,
+    isFinal,
+    isHeld,
+  };
+};
+
+// Daily Mileage Logs for a date range — one row per person-day that has an
+// attendance session (the latest session of the day carries the day's travel).
+export const getTeamTravelLog = async (
+  loggedInId: number,
+  callerCompanyId: number | null,
+  from: string,
+  to: string,
+  options?: { search?: string; userId?: number }
+) => {
+  assertTravelRange(from, to);
+  const teamIds = await travelTeamIds(loggedInId, callerCompanyId);
+  const emptyTotals = {
+    people: 0, days: 0, distanceKm: 0, allowance: 0, heldDays: 0, heldAllowance: 0,
+    notCalculatedDays: 0, failedDays: 0, openMeetingDays: 0, needsAttention: 0,
+  };
+  if (teamIds.length === 0) return { from, to, rows: [], totals: emptyTotals };
+
+  const userWhere: any = { id: { [Op.in]: teamIds }, role: "employee", status: { [Op.ne]: "delete" } };
+  if (options?.userId) userWhere.id = { [Op.in]: teamIds.filter((id) => id === Number(options.userId)) };
+  if (options?.search && options.search.trim()) {
+    const search = options.search.trim().slice(0, 100);
+    userWhere[Op.or] = [
+      { firstName: { [Op.iLike]: `%${search}%` } },
+      { lastName: { [Op.iLike]: `%${search}%` } },
+      { email: { [Op.iLike]: `%${search}%` } },
+      ...employeeIdSearchConditions(search),
+    ];
+  }
+  const people: any[] = await User.findAll({ where: userWhere, attributes: ["id", "firstName", "lastName", "email", "employeeCode"] });
+  if (people.length === 0) return { from, to, rows: [], totals: emptyTotals };
+  const ids = people.map((u) => Number(u.id));
+  const personById = new Map(people.map((u) => [Number(u.id), u]));
+
+  const sessions: any[] = await Attendance.findAll({
+    where: { employee_id: { [Op.in]: ids }, date: { [Op.between]: [from, to] }, punch_in: { [Op.ne]: null } },
+    attributes: [
+      "id", "employee_id", "date", "status", "punch_in", "punch_out", "autoPunchedOut", "attendanceSource",
+      "totalTravelDistanceKm", "vehicleAllowance", "vehicleAllowanceRateApplied", "distanceCalculationStatus",
+    ],
+    order: [["id", "ASC"]],
+  });
+  // Latest session per person-day.
+  const dayRow = new Map<string, any>();
+  for (const s of sessions) dayRow.set(`${s.employee_id}|${dateOnly(s.date)}`, s);
+
+  const startUtc = new Date(`${from}T00:00:00.000+05:30`);
+  const endUtc = new Date(`${to}T23:59:59.999+05:30`);
+  const meetingRows: any[] = await sequelize.query(
+    `SELECT user_id AS "userId", to_char((meeting_time_in AT TIME ZONE 'Asia/Kolkata')::date, 'YYYY-MM-DD') AS day,
+            COUNT(*)::int AS total, COUNT(*) FILTER (WHERE meeting_time_out IS NULL)::int AS open
+       FROM meetings
+      WHERE user_id IN (:ids) AND meeting_time_in BETWEEN :startUtc AND :endUtc
+      GROUP BY 1, 2`,
+    { replacements: { ids, startUtc, endUtc }, type: QueryTypes.SELECT }
+  );
+  const meetingsByDay = new Map(meetingRows.map((m) => [`${m.userId}|${m.day}`, m]));
+
+  // Daily Travel expense claims for the same days, so the log shows whether a
+  // day's allowance was already claimed (the claim itself refuses duplicates).
+  const claimRows: any[] = await sequelize.query(
+    `SELECT DISTINCT ON ("userId", date) id, "userId", date, amount, "approvedByAdmin", "approvedBySuperAdmin"
+       FROM expenses
+      WHERE "userId" IN (:ids) AND category = :category AND date BETWEEN :from AND :to
+        AND "approvedByAdmin" <> 'rejected' AND "approvedBySuperAdmin" <> 'rejected'
+      ORDER BY "userId", date, id DESC`,
+    { replacements: { ids, category: "Daily Travel & Mileage", from, to }, type: QueryTypes.SELECT }
+  );
+  const claimByDay = new Map(claimRows.map((c) => [`${c.userId}|${String(c.date).slice(0, 10)}`, c]));
+
+  const rows = [...dayRow.entries()].map(([key, s]) => {
+    const [uid, day] = key.split("|");
+    const u = personById.get(Number(uid));
+    const m = meetingsByDay.get(key);
+    const c = claimByDay.get(key);
+    const facts = travelDayFacts(s);
+    return {
+      attendanceId: s.id,
+      userId: Number(uid),
+      name: [u?.firstName, u?.lastName].filter(Boolean).join(" ") || u?.email,
+      email: u?.email ?? null,
+      employeeCode: u?.employeeCode ?? null,
+      date: day,
+      punchIn: s.punch_in,
+      punchOut: s.punch_out,
+      autoPunchedOut: !!s.autoPunchedOut,
+      corrected: s.attendanceSource === "REGULARIZATION",
+      meetingsCount: m?.total ?? 0,
+      openMeetings: m?.open ?? 0,
+      ...facts,
+      claim: c
+        ? {
+            id: c.id,
+            amount: c.amount != null ? Number(c.amount) : null,
+            status: c.approvedBySuperAdmin === "accepted" ? "approved" : c.approvedByAdmin === "accepted" ? "admin_approved" : "pending",
+          }
+        : null,
+    };
+  });
+  rows.sort((a, b) => (a.date === b.date ? String(a.name).localeCompare(String(b.name)) : a.date < b.date ? 1 : -1));
+
+  const totals = { ...emptyTotals };
+  const peopleSeen = new Set<number>();
+  for (const r of rows) {
+    peopleSeen.add(r.userId);
+    totals.days++;
+    if (r.isFinal) {
+      totals.distanceKm += r.distanceKm || 0;
+      totals.allowance += r.allowance || 0;
+    }
+    if (r.isHeld) { totals.heldDays++; totals.heldAllowance += r.heldAllowance || 0; }
+    if (r.status === "not_calculated") totals.notCalculatedDays++;
+    if (r.status === TRAVEL_STATUS.FAILED) totals.failedDays++;
+    if (r.openMeetings > 0) totals.openMeetingDays++;
+  }
+  totals.people = peopleSeen.size;
+  totals.distanceKm = Number(totals.distanceKm.toFixed(1));
+  totals.allowance = Number(totals.allowance.toFixed(2));
+  totals.heldAllowance = Number(totals.heldAllowance.toFixed(2));
+  totals.needsAttention = rows.filter(
+    (r) => r.isHeld || r.status === "not_calculated" || r.status === TRAVEL_STATUS.FAILED || r.openMeetings > 0
+  ).length;
+
+  return { from, to, rows, totals };
+};
+
+// Recalculate travel for days that were never calculated (or failed), using
+// only the locations already saved. Final days (calculated / no meetings /
+// decided) are never touched, so a locked rate or paid allowance can't
+// change. Admin/owner only (route); every change is logged.
+export const recalculateTeamTravel = async (
+  actorId: number,
+  callerCompanyId: number | null,
+  body: { userId?: number; date?: string; from?: string; to?: string }
+) => {
+  const from = String(body.from || body.date || "");
+  const to = String(body.to || body.date || "");
+  assertTravelRange(from, to);
+  const today = getISTDateString();
+  if (to >= today) {
+    // Today's open sessions finish at punch-out; recalculating them early
+    // would lock a half day.
+    if (from >= today) throw new ServiceError("Today isn't over yet — travel is calculated at punch-out");
+  }
+  const teamIds = await travelTeamIds(actorId, callerCompanyId);
+  let ids = teamIds;
+  if (body.userId != null) {
+    const uid = Number(body.userId);
+    if (!teamIds.includes(uid)) throw new ServiceError("This person is not on your team, or belongs to another company", 403);
+    ids = [uid];
+  }
+  if (ids.length === 0) return { checked: 0, recalculated: 0, byStatus: {}, skippedFinal: 0, limited: false };
+
+  const sessions: any[] = await Attendance.findAll({
+    where: {
+      employee_id: { [Op.in]: ids },
+      date: { [Op.between]: [from, to < today ? to : addDaysISO(today, -1)] },
+      punch_in: { [Op.ne]: null },
+      // Closed days: punched out, or closed without a punch-out.
+      [Op.or]: [{ punch_out: { [Op.ne]: null } }, { status: { [Op.notIn]: OPEN_SESSION_STATUSES } }],
+    },
+    order: [["id", "ASC"]],
+  });
+  const latest = new Map<string, any>();
+  for (const s of sessions) latest.set(`${s.employee_id}|${dateOnly(s.date)}`, s);
+
+  const candidates = [...latest.values()].filter(
+    (s) => !s.distanceCalculationStatus || RECALCULABLE_STATUSES.has(s.distanceCalculationStatus)
+  );
+  const skippedFinal = latest.size - candidates.length;
+  const batch = candidates.slice(0, TRAVEL_RECALC_MAX_ROWS);
+  const byStatus: Record<string, number> = {};
+
+  for (const row of batch) {
+    const before = {
+      status: row.distanceCalculationStatus ?? null,
+      km: row.totalTravelDistanceKm ?? null,
+      allowance: row.vehicleAllowance ?? null,
+    };
+    try {
+      await applyTravelSummaryOnPunchOut(row, Number(row.employee_id), dateOnly(row.date), callerCompanyId != null ? { id: callerCompanyId } : null);
+      await row.save({ fields: [...TRAVEL_FIELDS] });
+      const after = { status: row.distanceCalculationStatus, km: row.totalTravelDistanceKm ?? null, allowance: row.vehicleAllowance ?? null };
+      byStatus[after.status] = (byStatus[after.status] || 0) + 1;
+      AttendanceSecurity.logSecurityEvent({
+        userId: Number(row.employee_id),
+        companyId: callerCompanyId,
+        actorId,
+        eventType: "TRAVEL_RECALCULATED",
+        attendanceId: row.id,
+        message: `Travel recalculated for ${dateOnly(row.date)}`,
+        metadata: { date: dateOnly(row.date), before, after },
+      });
+    } catch (err) {
+      byStatus.error = (byStatus.error || 0) + 1;
+      console.error(`recalculateTeamTravel: attendance ${row.id} failed:`, err);
+    }
+  }
+
+  return {
+    checked: latest.size,
+    recalculated: batch.length,
+    byStatus,
+    skippedFinal,
+    limited: candidates.length > batch.length,
+  };
+};
+
+const addDaysISO = (day: string, n: number) => {
+  const d = new Date(`${day}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+};
+
+// Approve or reject the allowance held on a "partial" day (forgotten
+// punch-out / no punch-out location). Approve pays the measured km at the
+// rate locked for that day; reject sets it to 0. Admin/owner only (route).
+export const decideHeldTravelAllowance = async (
+  actorId: number,
+  callerCompanyId: number | null,
+  targetUserId: number,
+  date: string,
+  body: { action?: string; note?: string }
+) => {
+  if (!ISO_DAY.test(date)) throw new ServiceError("date must be YYYY-MM-DD");
+  const action = String(body.action || "");
+  if (action !== "approve" && action !== "reject") throw new ServiceError("action must be 'approve' or 'reject'");
+  const teamIds = await travelTeamIds(actorId, callerCompanyId);
+  if (!teamIds.includes(targetUserId)) {
+    throw new ServiceError("This person is not on your team, or belongs to another company", 403);
+  }
+  const row: any = await Attendance.findOne({
+    where: { employee_id: targetUserId, date, punch_in: { [Op.ne]: null }, [Op.or]: [{ punch_out: { [Op.ne]: null } }, { status: { [Op.notIn]: OPEN_SESSION_STATUSES } }] },
+    order: [["id", "DESC"]],
+  });
+  if (!row) throw new ServiceError("No closed attendance for this day", 404);
+  if (row.distanceCalculationStatus !== TRAVEL_STATUS.PARTIAL) {
+    throw new ServiceError("This day has no allowance waiting for approval", 409);
+  }
+  const km = Number(row.totalTravelDistanceKm ?? 0);
+  let rate = row.vehicleAllowanceRateApplied != null ? Number(row.vehicleAllowanceRateApplied) : null;
+  if (rate == null && callerCompanyId != null) {
+    rate = await findEffectiveVehicleAllowanceRateForDate(callerCompanyId, date, targetUserId);
+  }
+  if (rate == null) throw new ServiceError("No travel rate is set for this day", 409);
+
+  const note = String(body.note || "").trim().slice(0, 500) || null;
+  row.vehicleAllowanceRateApplied = rate;
+  if (action === "approve") {
+    row.vehicleAllowance = Number((km * rate).toFixed(2));
+    row.distanceCalculationStatus = TRAVEL_STATUS.PARTIAL_APPROVED;
+  } else {
+    row.vehicleAllowance = 0;
+    row.distanceCalculationStatus = TRAVEL_STATUS.PARTIAL_REJECTED;
+  }
+  await row.save({ fields: ["vehicleAllowanceRateApplied", "vehicleAllowance", "distanceCalculationStatus"] });
+
+  AttendanceSecurity.logSecurityEvent({
+    userId: targetUserId,
+    companyId: callerCompanyId,
+    actorId,
+    eventType: action === "approve" ? "TRAVEL_ALLOWANCE_APPROVED" : "TRAVEL_ALLOWANCE_REJECTED",
+    attendanceId: row.id,
+    message: note ?? undefined,
+    metadata: { date, km, rate, allowance: row.vehicleAllowance },
+  });
+
+  return {
+    userId: targetUserId,
+    date,
+    status: row.distanceCalculationStatus,
+    distanceKm: km,
+    rate,
+    allowance: Number(row.vehicleAllowance),
+  };
+};
+
+// Field Operations → Overview: real counts for the caller's team.
+export const getFieldOpsOverview = async (loggedInId: number, callerCompanyId: number | null, days = 30) => {
+  const teamIds = await travelTeamIds(loggedInId, callerCompanyId);
+  const to = addDaysISO(getISTDateString(), -1);
+  const from = addDaysISO(to, -(Math.min(Math.max(days, 1), TRAVEL_RANGE_MAX_DAYS) - 1));
+  if (teamIds.length === 0) {
+    return { activeStaff: 0, geofenceOn: 0, travel: { from, to, ...(await getTeamTravelLog(loggedInId, callerCompanyId, from, to)).totals } };
+  }
+  const [staff] = (await sequelize.query(
+    `SELECT COUNT(*)::int AS "activeStaff", COUNT(*) FILTER (WHERE "isGeofenceRequired")::int AS "geofenceOn"
+       FROM users WHERE id IN (:ids) AND status = 'active' AND role IN ('employee', 'manager')`,
+    { replacements: { ids: teamIds }, type: QueryTypes.SELECT }
+  )) as any[];
+  const log = await getTeamTravelLog(loggedInId, callerCompanyId, from, to);
+  return { activeStaff: staff?.activeStaff ?? 0, geofenceOn: staff?.geofenceOn ?? 0, travel: { from, to, ...log.totals } };
 };

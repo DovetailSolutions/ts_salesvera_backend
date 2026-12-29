@@ -73,6 +73,7 @@ const getCompanyOrgUserIds = async (userData: JwtPayload): Promise<number[]> => 
 };
 import { getISTDateString, formatISTTime } from "../../modules/shared/dateUtils";
 import { notifyMeetingScheduled } from "../../modules/meeting/meetingNotification";
+import { statusForNewMeeting } from "../../modules/meeting/meetingStatus.rules";
 import { getJobPersonalDetails } from "../../modules/shared/jobPersonalDetails";
 import { leadsEnabledOrFalse } from "../../modules/lead/lead.access";
 import { buildCelebrations } from "../../modules/birthday/celebrationInfo";
@@ -1078,6 +1079,8 @@ export const CreateMeeting = async (
 
     const validMeetingTimeIn = parseDateSafely(meetingTimeIn);
     const validScheduledTime = parseDateSafely(scheduledTime);
+    // Created with a check-in time = already started: save as "in", not "scheduled".
+    status = statusForNewMeeting(status, validMeetingTimeIn);
 
     const meeting = await Meeting.create(
       {
@@ -1549,7 +1552,7 @@ export const GetMeetingList = async (
   res: Response
 ): Promise<void> => {
   try {
-    const { page = "1", limit = "10", search = "", status, startDate, endDate } = req.query;
+    const { page = "1", limit = "10", search = "", status, startDate, endDate, from, to } = req.query;
 
     const pageNum = Math.max(Number(page) || 1, 1);
     const limitNum = Math.min(Number(limit) || 10, 50);
@@ -1598,6 +1601,22 @@ export const GetMeetingList = async (
         { "$MeetingCompany.company_email$": { [Op.iLike]: searchTerm } },
         { "$MeetingCompany.mobile_number$": { [Op.iLike]: searchTerm } },
         { "$MeetingCompany.company_name$": { [Op.iLike]: searchTerm } },
+        // The client's own name / mobile (what the lists show as the contact).
+        { "$MeetingUser.name$": { [Op.iLike]: searchTerm } },
+        { "$MeetingUser.mobile$": { [Op.iLike]: searchTerm } },
+      ];
+    }
+
+    /** Optional IST day range on when the meeting happened: its start time,
+     *  or its planned time if it never started (many meetings are started
+     *  without a plan, so scheduledTime alone would miss them). Separate
+     *  from startDate/endDate, which keep their existing meaning. */
+    const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
+    if (typeof from === "string" && typeof to === "string" && ISO_DAY.test(from) && ISO_DAY.test(to)) {
+      const range = { [Op.between]: [new Date(`${from}T00:00:00.000+05:30`), new Date(`${to}T23:59:59.999+05:30`)] };
+      meetingWhere[Op.and] = [
+        ...(meetingWhere[Op.and] || []),
+        { [Op.or]: [{ meetingTimeIn: range }, { meetingTimeIn: null, scheduledTime: range }] },
       ];
     }
 
@@ -2265,6 +2284,18 @@ export const CreateExpense = async (req: Request, res: Response) => {
         }
         const callerCompanyId = (req as any).userData?.companyId ? Number((req as any).userData.companyId) : null;
         const summary: any = await getSalesPersonTravelSummary(Number(userId), claimDate, callerCompanyId);
+        // Only a final travel day can be claimed (see getSalesPersonTravelSummary:
+        // vehicleAllowance is null until the day's distance is final).
+        const travelStatus = String(summary?.distanceCalculationStatus || "");
+        if (travelStatus === "in_progress") {
+          throw new Error(`Punch out first — travel for ${claimDate} is still in progress`);
+        }
+        if (travelStatus === "partial") {
+          throw new Error(`Travel for ${claimDate} is waiting for admin approval (punch-out location missing)`);
+        }
+        if (travelStatus === "not_calculated" || travelStatus === "failed") {
+          throw new Error(`Travel for ${claimDate} hasn't been calculated yet — ask your admin to recalculate it`);
+        }
         const allowance = Number(summary?.vehicleAllowance) || 0;
         if (allowance <= 0) {
           throw new Error(`No travel allowance to claim for ${claimDate}`);

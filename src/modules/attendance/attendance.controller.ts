@@ -291,3 +291,67 @@ export const AttendanceList = async (req: Request, res: Response): Promise<void>
     handleServiceError(res, error);
   }
 };
+
+// ── Field Operations ──────────────────────────────────────────────────────
+const callerOf = (req: Request) => {
+  const userData = req.userData as JwtPayload;
+  return {
+    id: Number(userData?.userId),
+    companyId: (userData as any)?.companyId ? Number((userData as any).companyId) : null,
+  };
+};
+
+export const getTeamTravelLog = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const caller = callerOf(req);
+    const today = getISTDateString();
+    const from = String(req.query.from || today);
+    const to = String(req.query.to || from);
+    const userId = req.query.userId ? Number(req.query.userId) : undefined;
+    const result = await AttendanceService.getTeamTravelLog(caller.id, caller.companyId, from, to, {
+      search: req.query.search ? String(req.query.search) : undefined,
+      userId: Number.isFinite(userId) ? userId : undefined,
+    });
+    createSuccess(res, "Travel log fetched successfully", result);
+  } catch (error) {
+    handleServiceError(res, error);
+  }
+};
+
+export const recalculateTeamTravel = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const caller = callerOf(req);
+    const result = await AttendanceService.recalculateTeamTravel(caller.id, caller.companyId, req.body || {});
+    createSuccess(res, "Travel recalculated", result);
+  } catch (error) {
+    handleServiceError(res, error);
+  }
+};
+
+export const decideHeldTravelAllowance = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const caller = callerOf(req);
+    const targetUserId = Number(req.params.userId);
+    if (!Number.isFinite(targetUserId)) {
+      badRequest(res, "Invalid userId");
+      return;
+    }
+    const result = await AttendanceService.decideHeldTravelAllowance(
+      caller.id, caller.companyId, targetUserId, String(req.params.date), req.body || {}
+    );
+    createSuccess(res, result.status === "partial_approved" ? "Allowance approved" : "Allowance rejected", result);
+  } catch (error) {
+    handleServiceError(res, error);
+  }
+};
+
+export const getFieldOpsOverview = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const caller = callerOf(req);
+    const days = req.query.days ? Number(req.query.days) : 30;
+    const result = await AttendanceService.getFieldOpsOverview(caller.id, caller.companyId, Number.isFinite(days) ? days : 30);
+    createSuccess(res, "Field operations overview fetched successfully", result);
+  } catch (error) {
+    handleServiceError(res, error);
+  }
+};

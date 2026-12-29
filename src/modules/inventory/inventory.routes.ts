@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { tokenCheck } from "../../config/jwtVerify";
 import { authorizeRoles } from "../../app/middlewear/rbac";
-import { handleInventoryFileUpload } from "./inventory.upload";
+import { handleInventoryFileUpload, handleItemImageUpload } from "./inventory.upload";
 import * as InventoryController from "./inventory.controller";
 
 // ============================================================
@@ -16,5 +16,8 @@ router.post("/inventory/items/bulk/validate", ...inventoryManagers, handleInvent
 router.post("/inventory/items/bulk/import", ...inventoryManagers, handleInventoryFileUpload, InventoryController.importBulkItems);
 // Download every item (optional ?categoryId=) as .xlsx or .csv (?format=).
 router.get("/inventory/items/export", ...inventoryManagers, InventoryController.exportItems);
+// Item photos (multipart "images", up to 8 per item, JPEG / PNG / WebP ≤ 5 MB).
+router.post("/inventory/items/:id/images", ...inventoryManagers, InventoryController.checkItemImageAccess, handleItemImageUpload, InventoryController.uploadItemImages);
+router.delete("/inventory/items/:id/images/:imageId", ...inventoryManagers, InventoryController.deleteItemImage);
 
 export default router;

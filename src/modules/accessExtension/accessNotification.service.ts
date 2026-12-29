@@ -215,6 +215,37 @@ export const notifySuperAdminsOfRequest = async (params: {
   );
 };
 
+// A tenant withdrew a pending request: tells every Super Admin that the
+// earlier "new request" alert no longer needs action. Best-effort.
+export const notifySuperAdminsOfCancellation = async (params: {
+  requesterName: string;
+  requestId: number;
+  requestType: string;
+  actorId: number;
+}) => {
+  const superAdmins = await User.findAll({
+    where: { role: "super_admin", status: { [Op.ne]: "delete" } },
+    attributes: ["id"],
+  }).catch(() => [] as any[]);
+
+  const what =
+    params.requestType === "employee_limit" ? "employee limit increase request"
+    : params.requestType === "plan_change" ? "plan change request"
+    : "access extension request";
+  await Promise.all(
+    (superAdmins as any[]).map((sa) =>
+      notifyQuietly({
+        receiverId: Number(sa.get("id")),
+        senderId: params.actorId,
+        type: NotificationType.SUBSCRIPTION,
+        title: "Request withdrawn",
+        body: `${params.requesterName} withdrew their ${what} (#${params.requestId}). No review is needed.`,
+        data: { event: "ACCESS_REQUEST_CANCELLED", requestId: params.requestId, requestType: params.requestType },
+      })
+    )
+  );
+};
+
 export const notifyRequestReviewed = async (params: {
   ownerUserId: number;
   actorId: number | null;

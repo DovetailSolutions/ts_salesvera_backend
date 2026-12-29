@@ -5,6 +5,8 @@ import { userHasPermission } from "../../config/checkPermission";
 import { ServiceError } from "../shared/serviceError";
 import { orderNetSql as orderValueSql } from "../shared/saleOrderValue"; // net, pre-GST (see saleOrderValue)
 import { daysInclusive, istToday, periodLabelOf } from "./salesTarget.rules";
+import { byBiggestGap, parseBoardSort, sortBoard, targetMismatch } from "./salesTarget.dashboard.rules";
+import { OrderFacts, orderFactsOf } from "./salesTarget.orderFacts";
 import {
   Caller, CLOSED_DAY_SQL, DEDUCTED_ORDER_SQL, ELIGIBLE_ORDER_SQL, ListFilters, ORDER_DAY_SQL, SALES_DEFINITION, TargetRow, companyOf, findTargets, fullName, isEmployee, isManager,
   parseFilters, serialize, targetOwnerSource,
@@ -178,7 +180,7 @@ const bucketOf = (day: string, group: string) => {
   return day;
 };
 
-const leaderboardOf = (rows: Row[]) =>
+const leaderboardOf = (rows: Row[], facts?: Map<number, OrderFacts>) =>
   rows
     .slice()
     .sort((a, b) => b.achievedAmount - a.achievedAmount || b.achievedOrders - a.achievedOrders || (b.progressPercent ?? 0) - (a.progressPercent ?? 0))
@@ -195,6 +197,13 @@ const leaderboardOf = (rows: Row[]) =>
       progressPercent: r.progressPercent,
       status: r.progressStatus,
       statusLabel: r.statusLabel,
+      expectedPercent: r.expectedPercent,
+      remainingAmount: r.remainingAmount,
+      remainingOrders: r.remainingOrders,
+      daysRemaining: r.daysRemaining,
+      requiredDaily: r.pace?.metric === "amount" ? r.pace.requiredDaily : null, // ₹ a day still needed
+      requiredOrdersDaily: r.pace?.metric === "orders" ? r.pace.requiredDaily : null,
+      ...(facts ? facts.get(r.id) : {}),
     }));
 
 /** Groups employee targets under each person's manager (or "Reporting to admin"). */
@@ -250,29 +259,29 @@ const teamsOf = async (rows: Row[], teamTargets: Row[]) => {
 };
 
 const recentActivity = async (caller: Caller, targetIds: number[], orders: any[]) => {
-  const items: { at: string; kind: string; text: string; amount?: number }[] = [];
+  const items: { at: string; kind: string; text: string; amount?: number; targetId?: number; userId?: number; by?: string }[] = [];
   if (targetIds.length) {
     const [hist, ach]: [any[], any[]] = await Promise.all([sequelize.query(
-      `SELECT h."action", h."changedAt", t."name", u."firstName", u."lastName", u."email"
+      `SELECT h."action", h."changedAt", t."id" AS "targetId", h."changedBy", t."name", u."firstName", u."lastName", u."email"
          FROM "sales_target_history" h JOIN "sales_targets" t ON t."id" = h."targetId"
          LEFT JOIN "users" u ON u."id" = h."changedBy"
         WHERE h."targetId" IN (:ids) ORDER BY h."changedAt" DESC LIMIT 10`,
       { replacements: { ids: targetIds }, type: QueryTypes.SELECT }
     ), sequelize.query(
-      `SELECT DISTINCT ON (n."targetId") n."sentAt", t."name", u."firstName", u."lastName", u."email"
+      `SELECT DISTINCT ON (n."targetId") n."sentAt", t."id" AS "targetId", u."id" AS "userId", t."name", u."firstName", u."lastName", u."email"
          FROM "sales_target_notifications" n JOIN "sales_targets" t ON t."id" = n."targetId"
          JOIN "users" u ON u."id" = COALESCE(t."employeeId", t."teamManagerId")
         WHERE n."targetId" IN (:ids) AND n."kind" = 'achieved' ORDER BY n."targetId", n."sentAt" DESC`,
       { replacements: { ids: targetIds }, type: QueryTypes.SELECT }
     )]) as any;
     const verb: Record<string, string> = { CREATED: "set", UPDATED: "updated", PERIOD_CHANGED: "changed the period of", REASSIGNED: "reassigned", CANCELLED: "cancelled" };
-    hist.forEach((h) => items.push({ at: new Date(h.changedAt).toISOString(), kind: "target", text: `${fullName(h)} ${verb[h.action] ?? "changed"} the target "${h.name}"` }));
-    ach.forEach((a) => items.push({ at: new Date(a.sentAt).toISOString(), kind: "achieved", text: `${fullName(a)} achieved "${a.name}"` }));
+    hist.forEach((h) => items.push({ at: new Date(h.changedAt).toISOString(), kind: "target", text: `${fullName(h)} ${verb[h.action] ?? "changed"} the target "${h.name}"`, targetId: Number(h.targetId), userId: h.changedBy ? Number(h.changedBy) : undefined, by: fullName(h) }));
+    ach.forEach((a) => items.push({ at: new Date(a.sentAt).toISOString(), kind: "achieved", text: `${fullName(a)} achieved "${a.name}"`, targetId: Number(a.targetId), userId: Number(a.userId), by: fullName(a) }));
   }
   orders.slice().sort((a, b) => (b.orderDate > a.orderDate ? 1 : -1)).slice(0, 10)
     .forEach((o) => items.push(o.deducted
-      ? { at: `${o.orderDate}T12:00:00.000Z`, kind: "cancellation", text: `${o.owner.name}'s ${o.number || "order"} was cancelled after its period ended — taken off the current target`, amount: o.amount }
-      : { at: `${o.orderDate}T12:00:00.000Z`, kind: "order", text: `${o.owner.name} closed ${o.number || "an order"} for ${o.customerName || "a customer"}`, amount: o.amount }));
+      ? { at: `${o.orderDate}T12:00:00.000Z`, kind: "cancellation", text: `${o.owner.name}'s ${o.number || "order"} was cancelled after its period ended — taken off the current target`, amount: o.amount, userId: o.owner.id, by: o.owner.name }
+      : { at: `${o.orderDate}T12:00:00.000Z`, kind: "order", text: `${o.owner.name} closed ${o.number || "an order"} for ${o.customerName || "a customer"}`, amount: o.amount, userId: o.owner.id, by: o.owner.name }));
   void caller;
   return items.sort((a, b) => (b.at > a.at ? 1 : -1)).slice(0, 10);
 };
@@ -284,7 +293,9 @@ export const getDashboard = async (caller: Caller, query: any) => {
   const [rowsRaw, prevRaw, teamRaw] = await Promise.all([
     findTargets(caller, w.f),
     findTargets(caller, { ...w.f, from: w.prevFrom, to: w.prevTo }),
-    isEmployee(caller) ? Promise.resolve([]) : findTargets(caller, { ...w.f, assignmentType: "team", employeeId: null }),
+    isEmployee(caller) ? Promise.resolve([])
+      : isManager(caller) ? findTargets(caller, { ...w.f, assignmentType: "team", employeeId: null, branchId: null, departmentId: null })
+        : findTargets(caller, { ...w.f, assignmentType: "team", employeeId: null }),
   ]);
   const [rows, prev, teamRows] = await Promise.all([serialize(rowsRaw, w.today), serialize(prevRaw, w.today), serialize(teamRaw, w.today)]);
   const totals = sumRows(rows);
@@ -308,7 +319,22 @@ export const getDashboard = async (caller: Caller, query: any) => {
     const b = buckets.get(bucketOf(o.orderDate, group));
     if (b) { b.sales += o.amount; b.orders += o.deducted ? -1 : 1; }
   });
-  const series = Array.from(buckets, ([bucket, v]) => ({ bucket, sales: round2(v.sales), orders: v.orders, target: round2(v.target) }));
+  // Manager: the team target's own pace per bucket, beside the members' pace.
+  const teamPace = new Map<string, number>();
+  if (isManager(caller)) {
+    for (let d = w.from; d <= w.to; d = shiftDay(d, 1)) {
+      for (const t of teamRaw) {
+        if (t.targetAmount && d >= t.startDate && d <= t.endDate) {
+          const k = bucketOf(d, group);
+          teamPace.set(k, (teamPace.get(k) ?? 0) + t.targetAmount / daysInclusive(t.startDate, t.endDate));
+        }
+      }
+    }
+  }
+  const series = Array.from(buckets, ([bucket, v]) => ({
+    bucket, sales: round2(v.sales), orders: v.orders, target: round2(v.target),
+    ...(isManager(caller) ? { teamTarget: teamPace.has(bucket) ? round2(teamPace.get(bucket)!) : null } : {}),
+  }));
   const peak = series.reduce((m, s) => Math.max(m, s.sales), 0);
 
   const cumulative = (list: any[], start: string, end: string) => {
@@ -324,9 +350,10 @@ export const getDashboard = async (caller: Caller, query: any) => {
   const todayIndex = w.today < w.from ? -1 : w.today > w.to ? cur.length - 1 : daysInclusive(w.from, w.today) - 1;
   const attainment = cur.map((v, i) => ({ day: i + 1, date: shiftDay(w.from, i), current: i <= todayIndex ? v : null, previous: prv[i] ?? null }));
 
-  const [teams, activity] = await Promise.all([
+  const [teams, activity, manager] = await Promise.all([
     isEmployee(caller) ? Promise.resolve([]) : teamsOf(rows, teamRows),
     recentActivity(caller, rowsRaw.map((t) => t.id).concat(teamRaw.map((t) => t.id)), orders),
+    isManager(caller) ? managerExtras(caller, w, rowsRaw, rows, teamRaw, teamRows, totals) : Promise.resolve(null),
   ]);
   return {
     window: { from: w.from, to: w.to, label: w.label, periodType: w.periodType, group, previous: { from: w.prevFrom, to: w.prevTo }, today: w.today, daysLeft: w.today > w.to ? 0 : w.today < w.from ? daysInclusive(w.from, w.to) : daysInclusive(w.today, w.to) },
@@ -338,8 +365,16 @@ export const getDashboard = async (caller: Caller, query: any) => {
     },
     previousTotals: prevTotals,
     salesChange: pct(totals.salesAmount - prevTotals.salesAmount, prevTotals.salesAmount),
-    leaderboard: leaderboardOf(rows),
-    atRisk: rows.filter((r) => r.progressStatus === "at_risk" || (r.progressStatus === "overdue")).map((r) => ({ targetId: r.id, employee: r.employee, progressPercent: r.progressPercent, expectedPercent: r.expectedPercent, status: r.progressStatus, statusLabel: r.statusLabel })),
+    leaderboard: leaderboardOf(rows, manager?.facts),
+    atRisk: (manager ? byBiggestGap : <T,>(x: T[]) => x)(rows.filter((r) => r.progressStatus === "at_risk" || (r.progressStatus === "overdue")).map((r) => ({ targetId: r.id, employee: r.employee, progressPercent: r.progressPercent, expectedPercent: r.expectedPercent, status: r.progressStatus, statusLabel: r.statusLabel,
+      ...(manager ? {
+        targetAmount: r.targetAmount, achievedAmount: r.achievedAmount, remainingAmount: r.remainingAmount,
+        targetOrderCount: r.targetOrderCount, achievedOrders: r.achievedOrders, remainingOrders: r.remainingOrders,
+        daysRemaining: r.daysRemaining, requiredDaily: r.pace?.metric === "amount" ? r.pace.requiredDaily : null,
+        requiredOrdersDaily: r.pace?.metric === "orders" ? r.pace.requiredDaily : null,
+        ...manager.facts.get(r.id),
+      } : {}),
+    }))),
     teams,
     teamTargets: teamRows,
     series,
@@ -348,7 +383,58 @@ export const getDashboard = async (caller: Caller, query: any) => {
     topOrders: orders.filter((o) => !o.deducted).slice(0, 10),
     recentActivity: activity,
     definition: SALES_DEFINITION,
+    ...(manager ? { manager: manager.out } : {}),
   };
+};
+
+/**
+ * Manager-only additions to the dashboard (nothing existing changes):
+ *  drafts      the members' sold figure split: how much is still in draft orders
+ *              (drafts DO count toward targets — same rule as the admin page)
+ *  teamTargets per team target: its draft share and how far it is from the
+ *              members' own targets added up (mismatch over 20%)
+ *  people      everyone with an employee target in the period and branch (the
+ *              employee filter's choices), with code, branch and %
+ *  filtersIgnoredOnTeamTarget  the team target always covers the whole team
+ */
+const managerExtras = async (
+  caller: Caller, w: ReturnType<typeof windowOf>, rowsRaw: TargetRow[], rows: Row[], teamRaw: TargetRow[], teamRows: Row[], totals: ReturnType<typeof sumRows>
+) => {
+  const filtered = Boolean(w.f.employeeId || w.f.branchId || w.f.departmentId);
+  const [facts, teamFacts, peopleRows, allMembersRaw] = await Promise.all([
+    orderFactsOf(rowsRaw),
+    orderFactsOf(teamRaw),
+    w.f.employeeId ? findTargets(caller, { ...w.f, employeeId: null }).then((r) => serialize(r, w.today)) : Promise.resolve(rows),
+    filtered ? findTargets(caller, { ...w.f, employeeId: null, branchId: null, departmentId: null }) : Promise.resolve(rowsRaw),
+  ]);
+  const membersTargetAll = round2(allMembersRaw.reduce((a, t) => a + (t.targetAmount ?? 0), 0));
+  // Same rows as "Sold so far": amount targets only for ₹, every target for orders.
+  let draftAmount = 0;
+  let draftOrders = 0;
+  rows.forEach((r) => {
+    const f = facts.get(r.id);
+    if (!f) return;
+    if (r.targetAmount !== null) draftAmount += f.draftAmount ?? 0;
+    draftOrders += f.draftOrders ?? 0;
+  });
+  const out = {
+    soldRule: "Sold = sale orders created in the period that are not cancelled, rejected or deleted, before GST. Draft orders count; they are shown separately.",
+    drafts: { amount: round2(draftAmount), orders: draftOrders, ofSoldPercent: totals.achievedAmount > 0 ? round2((draftAmount / totals.achievedAmount) * 100) : null },
+    teamTargets: teamRows.map((tt) => ({
+      id: tt.id,
+      draftAmount: teamFacts.get(tt.id)?.draftAmount ?? null,
+      draftOrders: teamFacts.get(tt.id)?.draftOrders ?? null,
+      lastOrderDate: teamFacts.get(tt.id)?.lastOrderDate ?? null,
+      membersTargetAmount: membersTargetAll,
+      ...targetMismatch(tt.targetAmount, membersTargetAll),
+    })),
+    filtersIgnoredOnTeamTarget: filtered && teamRows.length > 0,
+    people: peopleRows
+      .filter((r) => r.employee?.id)
+      .map((r) => ({ id: r.employee!.id, name: r.employee!.name, employeeCode: r.employee!.employeeCode, branch: r.employee!.branch, targetId: r.id, progressPercent: r.progressPercent, status: r.progressStatus }))
+      .sort((a, b) => String(a.name).localeCompare(String(b.name))),
+  };
+  return { facts, out };
 };
 
 /**
@@ -364,15 +450,20 @@ export const getLeaderboard = async (caller: Caller, query: any) => {
   const page = Math.max(1, Math.floor(Number(query?.page)) || 1);
   const limit = Math.min(100, Math.max(1, Math.floor(Number(query?.limit)) || 10));
   const search = String(query?.search ?? "").trim().toLowerCase().slice(0, 100);
-  const all = leaderboardOf(await serialize(await findTargets(caller, w.f), w.today));
-  const rows = search
+  const raw = await findTargets(caller, w.f);
+  const all = leaderboardOf(await serialize(raw, w.today), isManager(caller) ? await orderFactsOf(raw) : undefined);
+  const found = search
     ? all.filter((r: any) => [r.employee?.name, r.employee?.employeeCode, r.employee?.email].some((v) => String(v ?? "").toLowerCase().includes(search)))
     : all;
+  // ?sort / ?dir reorder the page without changing anyone's rank.
+  const order = parseBoardSort(query?.sort, query?.dir);
+  const rows = order.sort === "rank" && order.dir === "asc" ? found : sortBoard(found, order.sort, order.dir);
   const totalPages = Math.ceil(rows.length / limit);
   return {
     items: rows.slice((page - 1) * limit, page * limit),
     pagination: { page, limit, total: rows.length, totalPages, hasPrev: page > 1, hasNext: page < totalPages },
     totalPeople: all.length,
+    sort: order,
   };
 };
 
@@ -428,10 +519,17 @@ export const getReport = async (caller: Caller, query: any) => {
 export const exportTargets = async (caller: Caller, query: any) => {
   if (isEmployee(caller)) throw new ServiceError("Employees can't export targets", 403);
   if (!(await userHasPermission(caller.userId, caller.role, "sales-target", "export"))) throw new ServiceError("You don't have 'sales-target:export' permission", 403);
-  const f = parseFilters(query);
-  const raw = await findTargets(caller, f);
-  const rows = (await serialize(raw)).filter((r) => !f.progressStatus || f.progressStatus.includes(r.progressStatus));
+  // Manager: exactly what the dashboard shows for the same filters — the
+  // members' targets of the period's type plus the whole team's target — with
+  // the draft share and a Summary sheet. Admin / owner: unchanged.
+  const mw = isManager(caller) ? windowOf(query) : null;
+  const f: ListFilters = mw ? { ...mw.f, assignmentType: null } : parseFilters(query);
+  const raw = mw
+    ? (await Promise.all([findTargets(caller, mw.f), findTargets(caller, { ...mw.f, assignmentType: "team", employeeId: null, branchId: null, departmentId: null })])).flat()
+    : await findTargets(caller, f);
+  const rows = (await serialize(raw, mw?.today)).filter((r) => !f.progressStatus || f.progressStatus.includes(r.progressStatus));
   const orders = await creditedOrders(raw.filter((t) => rows.some((r) => r.id === t.id)), f.from ?? "1900-01-01", f.to ?? "2999-12-31");
+  const facts = mw ? await orderFactsOf(raw) : null;
 
   const wb = new ExcelJS.Workbook();
   wb.creator = "SalesVera";
@@ -444,6 +542,31 @@ export const exportTargets = async (caller: Caller, query: any) => {
     { k: "Generated (IST)", v: istToday() },
     { k: "Filters", v: JSON.stringify({ from: f.from, to: f.to, periodType: f.periodType, status: f.progressStatus, employeeId: f.employeeId, teamId: f.teamManagerId, departmentId: f.departmentId, branchId: f.branchId }) },
   ]);
+  if (mw && facts) {
+    // Summary: the dashboard's two cards, same numbers.
+    const members = rows.filter((r) => r.assignmentType === "employee");
+    const m = sumRows(members);
+    const drafts = members.reduce((a, r) => a + (r.targetAmount !== null ? facts.get(r.id)?.draftAmount ?? 0 : 0), 0);
+    const sum = wb.addWorksheet("Summary");
+    sum.columns = [{ header: "Item", key: "k", width: 50 }, { header: "Value", key: "v", width: 26 }];
+    sum.addRows([
+      { k: "Period", v: `${mw.label} (${mw.from} to ${mw.to})` },
+      { k: "Members with a target", v: m.targets },
+      { k: "Members' targets added up", v: m.targetAmount },
+      { k: "Members' sold so far", v: m.achievedAmount },
+      { k: "  of which in draft orders (counted)", v: round2(drafts) },
+      { k: "Members' achievement %", v: m.achievementPercent ?? "" },
+      { k: "Members who reached their target", v: `${m.achievedCount} of ${m.targets}` },
+      ...rows.filter((r) => r.assignmentType === "team").flatMap((tt) => [
+        { k: `Team target "${tt.name}"`, v: tt.targetAmount ?? "" },
+        { k: "  team sold so far (every order of the whole team)", v: tt.achievedAmount },
+        { k: "  of which in draft orders (counted)", v: facts.get(tt.id)?.draftAmount ?? "" },
+        { k: "  team achievement %", v: tt.amountPercent ?? tt.orderPercent ?? "" },
+      ]),
+    ]);
+    sum.getColumn("v").numFmt = "#,##0.00";
+    sum.getRow(1).font = { bold: true };
+  }
   const ws = wb.addWorksheet("Targets");
   ws.columns = [
     { header: "Target", key: "name", width: 28 }, { header: "Assigned to", key: "assignee", width: 26 }, { header: "Type", key: "assignmentType", width: 10 },
@@ -453,13 +576,21 @@ export const exportTargets = async (caller: Caller, query: any) => {
     { header: "Target Amount", key: "targetAmount", width: 15 }, { header: "Achieved Amount", key: "achievedAmount", width: 16 }, { header: "Remaining Amount", key: "remainingAmount", width: 17 },
     { header: "Achievement %", key: "amountPercent", width: 14 }, { header: "Target Orders", key: "targetOrderCount", width: 13 }, { header: "Completed Orders", key: "achievedOrders", width: 16 },
     { header: "Order %", key: "orderPercent", width: 10 }, { header: "Status", key: "statusLabel", width: 13 }, { header: "Days Left", key: "daysRemaining", width: 10 },
+    ...(facts ? [
+      { header: "Of Achieved: In Draft Orders", key: "draftAmount", width: 18 }, { header: "Draft Orders", key: "draftOrders", width: 12 },
+      { header: "Needed Per Day", key: "requiredDaily", width: 15 }, { header: "Last Order", key: "lastOrderDate", width: 12 },
+    ] : []),
   ];
   rows.forEach((r) => ws.addRow({
     ...r, assignee: r.assigneeName, code: r.employee?.employeeCode ?? "", department: r.employee?.department ?? "",
     targetAmount: r.targetAmount ?? "", remainingAmount: r.remainingAmount ?? "", amountPercent: r.amountPercent ?? "",
     targetOrderCount: r.targetOrderCount ?? "", orderPercent: r.orderPercent ?? "",
+    ...(facts ? {
+      draftAmount: facts.get(r.id)?.draftAmount ?? "", draftOrders: facts.get(r.id)?.draftOrders ?? "",
+      requiredDaily: r.pace?.metric === "amount" && r.pace.requiredDaily !== null ? r.pace.requiredDaily : "", lastOrderDate: facts.get(r.id)?.lastOrderDate ?? "",
+    } : {}),
   }));
-  ["targetAmount", "achievedAmount", "remainingAmount"].forEach((k) => (ws.getColumn(k).numFmt = "#,##0.00"));
+  ["targetAmount", "achievedAmount", "remainingAmount", ...(facts ? ["draftAmount", "requiredDaily"] : [])].forEach((k) => (ws.getColumn(k).numFmt = "#,##0.00"));
   ws.getRow(1).font = { bold: true };
   const os = wb.addWorksheet("Contributions");
   os.columns = [

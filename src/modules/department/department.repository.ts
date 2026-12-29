@@ -1,4 +1,4 @@
-import { Op } from "sequelize";
+import { Op, Transaction } from "sequelize";
 import { Department } from "../../config/dbConnection";
 
 // ============================================================
@@ -21,7 +21,7 @@ export interface DepartmentCreateRow {
   companyId: number | null;
 }
 
-export const createDepartment = (row: DepartmentCreateRow) => Department.create(row as any);
+export const createDepartment = (row: DepartmentCreateRow, transaction?: Transaction) => Department.create(row as any, { transaction });
 
 // Plain lookup by id — access is checked separately in the service layer
 // via hasCompanyAccess (see assertDepartmentAccess), the same

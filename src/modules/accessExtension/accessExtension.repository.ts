@@ -16,7 +16,33 @@ export const findPendingRequestForOwner = (ownerUserId: number, requestType?: st
   });
 
 export const findPendingRequestsForOwner = (ownerUserId: number) =>
-  AccessExtensionRequest.findAll({ where: { ownerUserId, status: "pending" }, order: [["createdAt", "DESC"]] });
+  AccessExtensionRequest.findAll({
+    where: { ownerUserId, status: "pending" },
+    // Who asked, for "requested by Priya" on the tenant's pending banner.
+    include: [{ model: User, as: "requestedBy", attributes: ["id", "firstName", "lastName", "role"], required: false }],
+    order: [["createdAt", "DESC"]],
+  });
+
+// Withdrawal entries for the given requests, newest first, each with the
+// withdrawing user's name. The audit table has no User association, so the
+// names are looked up in one extra query.
+export const findCancellationLogs = async (requestIds: number[]) => {
+  const logs: any[] = await AccessAuditLog.findAll({
+    where: { entityType: "extension_request", action: "cancelled", entityId: requestIds },
+    order: [["createdAt", "DESC"]],
+  });
+  const actorIds = [...new Set(logs.map((l) => Number(l.actorId)).filter(Boolean))];
+  const actors: any[] = actorIds.length
+    ? await User.findAll({ where: { id: actorIds }, attributes: ["id", "firstName", "lastName"] })
+    : [];
+  const byId = new Map(actors.map((u) => [Number(u.id), u]));
+  return logs.map((l) => ({
+    entityId: l.entityId,
+    createdAt: l.createdAt,
+    actorRole: l.actorRole,
+    actor: byId.get(Number(l.actorId)) ?? null,
+  }));
+};
 
 export const createRequest = (row: any) => AccessExtensionRequest.create(row);
 
@@ -47,10 +73,12 @@ export const findRequestsForOwnerPaginated = (ownerUserId: number, limit: number
 export const findAllRequestsPaginated = (params: {
   status?: string;
   requestType?: string;
+  ownerUserId?: number;
   limit: number;
   offset: number;
 }) => {
   const where: any = {};
+  if (params.ownerUserId) where.ownerUserId = params.ownerUserId;
   if (params.status) where.status = params.status;
   if (params.requestType) where.requestType = params.requestType;
   return AccessExtensionRequest.findAndCountAll({

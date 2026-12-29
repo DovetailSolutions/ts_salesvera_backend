@@ -155,7 +155,7 @@ export const FEATURE_ROUTES: Array<{ feature: FeatureKey; pattern: RegExp }> = [
   // Pro — travel & mileage
   { feature: "travel_allowance", pattern: /^\/admin\/(travel|travel-range|vehicle-allowance-rates|fuel-expense|get-fuel-expense)(\/|$)/ },
   { feature: "travel_allowance", pattern: /^\/admin\/sales-person\/[^/]+\/travel(\/|$)/ },
-  { feature: "travel_allowance", pattern: /^\/admin\/sales-team\/travel-summary(\/|$)/ },
+  { feature: "travel_allowance", pattern: /^\/admin\/sales-team\/(travel-summary|travel-log|travel)(\/|$)/ },
   { feature: "travel_allowance", pattern: /^\/api\/(travel|travel-range)(\/|$)/ },
   // Pro — expenses
   { feature: "expenses", pattern: /^\/admin\/(getexpense|getexpance|get-expense|export-expense|addexpense|addexpance|expense|approved-expense|user-expense)(\/|$)/ },
@@ -163,7 +163,7 @@ export const FEATURE_ROUTES: Array<{ feature: FeatureKey; pattern: RegExp }> = [
   // Advance — separation
   { feature: "separation", pattern: /^\/admin\/separation(\/|$)/ },
   // Advance — order management (items, quotations/sale orders, invoices, sale records)
-  { feature: "order_management", pattern: /^\/admin\/(addcategory|getcategory|getcategory-with-subcategories|getcategoy|updatecategory|deletecategory|category|sub-category|addsubcategory|updatesubcategory|getsubcategory|add|addquotation|getquotationlist|getquotationpdflist|downloadquotationpdf|addquotationpdf|addinvoice|getinvoice|updateinvoice|finalizeinvoice|get-record-sale|updatequotation)(\/|$)/ },
+  { feature: "order_management", pattern: /^\/admin\/(addcategory|getcategory|getcategory-with-subcategories|getcategoy|updatecategory|deletecategory|category|sub-category|addsubcategory|updatesubcategory|getsubcategory|add|addquotation|getquotationlist|getquotationpdflist|downloadquotationpdf|addquotationpdf|addinvoice|getinvoice|updateinvoice|finalizeinvoice|get-record-sale|updatequotation|admin-sales-summary)(\/|$)/ },
   { feature: "order_management", pattern: /^\/api\/(my-sales|getcategory|getsubcategory|addquotation|getquotation|getquotationpdf|getquotationpdflist|downloadquotationpdf|updatequotation|addinvoice|getinvoice|quotationtoinvoice|recordsale|getrecordsale|updaterecordsale|deleterecordsale)(\/|$)/ },
   // Advance — inventory
   { feature: "inventory", pattern: /^\/admin\/inventory(\/|$)/ },

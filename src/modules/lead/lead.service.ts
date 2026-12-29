@@ -14,6 +14,8 @@ import { generateQuotationNumber } from "../../app/controller/admin";
 import { isLeadsEnabled, leadsEnabledOrFalse } from "./lead.access";
 import { userHasPermission } from "../../config/checkPermission";
 import { orderValueSql } from "../shared/saleOrderValue";
+import { changePercent, confirmedConversion, previousPeriod, trendBucket } from "./lead.insights.rules";
+import { draftOrderValue, followUpClause, followUpForStatusChange, lostReasonBreakdown, mayReorder, usesConfirmedConversion } from "./lead.employee.rules";
 import { Lead, LeadHistory, LeadProduct, LeadStatus, OPEN_STATUSES, MANUAL_STATUSES, MANUAL_SOURCES, LeadEvent } from "./lead.models";
 import {
   ListFilters, ProductLine, SOURCE_LABELS, STATUS_LABELS,
@@ -404,9 +406,31 @@ const buildWhere = (scope: Scope, f: ListFilters, today: string) => {
   }
   if (f.followUp) {
     clauses.push(`l."status" IN ('new', 'contacted', 'interested')`);
+    clauses.push(followUpClause(f.followUp));
+  }
+  if (f.order) {
+    // Won leads by the state of their sale order (dead = cancelled / deleted / rejected; none = no order row).
+    clauses.push(`l."status" = 'won'`);
+    // live = a real sale: not cancelled / deleted / rejected and not a draft.
+    const st = `COALESCE(o."status"::text, '')`;
+    const orderIs = {
+      active: `${st} NOT IN ('cancelled', 'deleted', 'rejected', 'draft')`,
+      draft: `${st} = 'draft'`,
+      cancelled: `${st} IN ('cancelled', 'deleted', 'rejected')`,
+    };
     clauses.push(
-      f.followUp === "today" ? `l."nextFollowUpDate" = :today` : f.followUp === "overdue" ? `l."nextFollowUpDate" < :today` : `l."nextFollowUpDate" > :today`
+      f.order === "none"
+        ? `NOT EXISTS (SELECT 1 FROM "quotations" o WHERE o."id" = l."salesOrderId")`
+        : `EXISTS (SELECT 1 FROM "quotations" o WHERE o."id" = l."salesOrderId" AND ${orderIs[f.order]})`
     );
+  }
+  if (f.stuck) {
+    // Open leads whose last activity (latest history entry, else creation) is N+ days old.
+    clauses.push(`l."status" IN ('new', 'contacted', 'interested')`);
+    clauses.push(
+      `COALESCE((SELECT MAX(h."changedAt") FROM "lead_history" h WHERE h."leadId" = l."id"), l."createdAt") < NOW() - (:stuckDays * INTERVAL '1 day')`
+    );
+    replacements.stuckDays = f.stuck;
   }
   if (f.search) {
     const digits = f.search.replace(/\D/g, "");
@@ -478,7 +502,7 @@ const findVisibleLead = async (caller: Caller, leadId: number, transaction?: Tra
   return lead;
 };
 
-const permissionsFor = async (caller: Caller, lead: { status: string; salesOrderId: number | null }) => {
+const permissionsFor = async (caller: Caller, lead: { status: string; salesOrderId: number | null }, orderStatus?: unknown) => {
   const closed = !!lead.salesOrderId;
   const [mayUpdate, mayMove] = await Promise.all(
     ["update", "move"].map((a) => userHasPermission(caller.userId, caller.role, "lead", a))
@@ -488,7 +512,8 @@ const permissionsFor = async (caller: Caller, lead: { status: string; salesOrder
     canEdit: editable,
     canChangeStatus: editable,
     canMove: !closed && mayMove && (isAdmin(caller) || isManager(caller)),
-    canCreateSalesOrder: editable,
+    // Closed leads stay locked, except a Won lead whose order is dead may get a new one.
+    canCreateSalesOrder: editable || (mayUpdate && mayReorder(lead.status, lead.salesOrderId, orderStatus)),
     allowedStatuses: !editable ? [] : MANUAL_STATUSES.filter((s) => s !== lead.status),
   };
 };
@@ -576,7 +601,7 @@ export const getLeadDetails = async (caller: Caller, leadId: number) => {
       changedBy: h.changedBy ? { id: Number(h.changedBy), name: fullName(h) } : null,
       meta: h.meta ?? null,
     })),
-    permissions: await permissionsFor(caller, lead),
+    permissions: await permissionsFor(caller, lead, row?.salesOrderStatus),
   };
 };
 
@@ -726,9 +751,15 @@ export const changeStatus = async (caller: Caller, leadId: number, body: any) =>
     assertNotClosed(lead);
     assertStatusChange(lead.status, next);
     const prev = lead.status;
-    await lead.update({ status: next, wonAt: next === "won" ? new Date() : null }, { transaction });
+    // Optional, additive: a follow-up date set together with an open status.
+    const followUp = followUpForStatusChange(next, body?.nextFollowUpDate);
+    await lead.update(
+      { status: next, wonAt: next === "won" ? new Date() : null, ...(followUp !== undefined ? { nextFollowUpDate: followUp } : {}) },
+      { transaction }
+    );
     const note = parseNotes(body?.note);
-    await addHistory(lead, "STATUS_CHANGE", caller.userId, prev, next, note ? { note } : null, transaction);
+    const meta = { ...(note ? { note } : {}), ...(followUp !== undefined ? { nextFollowUpDate: followUp } : {}) };
+    await addHistory(lead, "STATUS_CHANGE", caller.userId, prev, next, Object.keys(meta).length ? meta : null, transaction);
   });
   return getLeadDetails(caller, leadId);
 };
@@ -765,12 +796,169 @@ const pageOf = (page: number, limit: number, total: number) => {
   return { page, limit, total, totalPages, hasPrev: page > 1, hasNext: page < totalPages };
 };
 
+// Won leads split by their sale order (q = the joined order): live (a real
+// sale — not cancelled / deleted / rejected, not a draft) / draft /
+// cancelled-deleted-rejected / no order; plus the value of the live orders.
+const WON_BREAKDOWN_SQL = `
+  COUNT(*) FILTER (WHERE l."status" = 'won' AND q."id" IS NOT NULL AND COALESCE(q."status"::text, '') NOT IN ('cancelled', 'deleted', 'rejected', 'draft'))::int AS "wonActive",
+  COUNT(*) FILTER (WHERE l."status" = 'won' AND q."id" IS NOT NULL AND q."status"::text = 'draft')::int AS "wonDraft",
+  COALESCE(SUM(CASE WHEN l."status" = 'won' AND q."id" IS NOT NULL AND COALESCE(q."status"::text, '') NOT IN ('cancelled', 'deleted', 'rejected', 'draft') THEN ${orderValueSql("q")} ELSE 0 END), 0)::float AS "orderValueLive",
+  COUNT(*) FILTER (WHERE l."status" = 'won' AND q."id" IS NOT NULL AND COALESCE(q."status"::text, '') IN ('cancelled', 'deleted', 'rejected'))::int AS "wonCancelled",
+  COUNT(*) FILTER (WHERE l."status" = 'won' AND q."id" IS NULL)::int AS "wonNoOrder"`;
+
+const breakdownOf = (r: any) => ({
+  active: Number(r?.wonActive) || 0,
+  draft: Number(r?.wonDraft) || 0,
+  cancelled: Number(r?.wonCancelled) || 0,
+  none: Number(r?.wonNoOrder) || 0,
+});
+
+// Allowed ?perfSort= keys → SQL (aliases of the performance query).
+const PERF_SORTS: Record<string, string> = {
+  total: `"total"`,
+  open: `"open"`,
+  won: `"won"`,
+  live: `"wonActive"`,
+  lost: `"lost"`,
+  conversion: `(COUNT(*) FILTER (WHERE l."status" = 'won' AND q."id" IS NOT NULL AND COALESCE(q."status"::text, '') NOT IN ('cancelled', 'deleted', 'rejected', 'draft'))::float / NULLIF(COUNT(*), 0))`,
+  orderValue: `"orderValue"`,
+};
+
+const STUCK_DAYS = 7;
+
+/**
+ * Manager Lead Dashboard extras, all for the same scope and filters as the
+ * cards: previous period (same length, only when both dates are set), trend
+ * (created per day/week, and won by the date it was won), by source, stuck
+ * open leads (no activity for STUCK_DAYS+) and average days to win.
+ */
+const getManagerInsights = async (scope: Scope, filters: ListFilters, today: string, total: number, won: ReturnType<typeof breakdownOf>) => {
+  const { where, replacements } = buildWhere(scope, filters, today);
+  const prev = previousPeriod(filters.from, filters.to);
+  const stuckW = buildWhere(scope, { ...filters, stuck: STUCK_DAYS }, today);
+
+  const [[minRow], sourceRows, [stuckRow], [winRow], prevRows] = await Promise.all([
+    filters.from
+      ? Promise.resolve([{ first: filters.from }])
+      : sequelize.query(`SELECT TO_CHAR(MIN((l."createdAt" AT TIME ZONE 'Asia/Kolkata')::date), 'YYYY-MM-DD') AS "first" FROM "leads" l WHERE ${where}`, { replacements, type: QueryTypes.SELECT }),
+    sequelize.query(
+      `SELECT l."source", COUNT(*)::int AS "total", COUNT(*) FILTER (WHERE l."status" = 'won')::int AS "won", ${WON_BREAKDOWN_SQL}
+         FROM "leads" l LEFT JOIN "quotations" q ON q."id" = l."salesOrderId"
+        WHERE ${where} GROUP BY l."source" ORDER BY "total" DESC`,
+      { replacements, type: QueryTypes.SELECT }
+    ),
+    sequelize.query(`SELECT COUNT(*)::int AS "count" FROM "leads" l WHERE ${stuckW.where}`, { replacements: stuckW.replacements, type: QueryTypes.SELECT }),
+    sequelize.query(
+      `SELECT ROUND(AVG(EXTRACT(EPOCH FROM (l."wonAt" - l."createdAt")) / 86400)::numeric, 1)::float AS "avgDays", COUNT(*)::int AS "n"
+         FROM "leads" l WHERE ${where} AND l."status" = 'won' AND l."wonAt" IS NOT NULL`,
+      { replacements, type: QueryTypes.SELECT }
+    ),
+    prev
+      ? (async () => {
+          const pw = buildWhere(scope, { ...filters, from: prev.from, to: prev.to }, today);
+          return sequelize.query(
+            `SELECT COUNT(*)::int AS "total", COUNT(*) FILTER (WHERE l."status" = 'won')::int AS "won",
+                    COALESCE(SUM(CASE WHEN l."status" = 'won' AND q."status" NOT IN ('cancelled', 'deleted', 'rejected') THEN ${orderValueSql("q")} ELSE 0 END), 0)::float AS "orderValue",
+                    ${WON_BREAKDOWN_SQL}
+               FROM "leads" l LEFT JOIN "quotations" q ON q."id" = l."salesOrderId" WHERE ${pw.where}`,
+            { replacements: pw.replacements, type: QueryTypes.SELECT }
+          );
+        })()
+      : Promise.resolve([]),
+  ]);
+
+  // Trend over the range (All time = first lead in scope → today).
+  const tFrom = (minRow as any)?.first || today;
+  const tTo = filters.to || today;
+  const unit = trendBucket(tFrom, tTo);
+  const trendRows: any[] = total
+    ? await sequelize.query(
+        `WITH f AS (SELECT l."createdAt", l."wonAt", l."status" FROM "leads" l WHERE ${where})
+         SELECT TO_CHAR(b, 'YYYY-MM-DD') AS "bucket",
+                (SELECT COUNT(*) FROM f WHERE DATE_TRUNC('${unit}', (f."createdAt" AT TIME ZONE 'Asia/Kolkata')) = b)::int AS "created",
+                (SELECT COUNT(*) FROM f WHERE f."status" = 'won' AND f."wonAt" IS NOT NULL
+                    AND DATE_TRUNC('${unit}', (f."wonAt" AT TIME ZONE 'Asia/Kolkata')) = b)::int AS "won"
+           FROM GENERATE_SERIES(DATE_TRUNC('${unit}', CAST(:tFrom AS date)), DATE_TRUNC('${unit}', CAST(:tTo AS date)), INTERVAL '1 ${unit}') AS b
+          ORDER BY b`,
+        { replacements: { ...replacements, tFrom, tTo }, type: QueryTypes.SELECT }
+      )
+    : [];
+
+  const p = (prevRows as any[])[0];
+  return {
+    stuckDays: STUCK_DAYS,
+    stuck: Number((stuckRow as any)?.count) || 0,
+    avgDaysToWin: (winRow as any)?.n ? Number((winRow as any).avgDays) : null,
+    trend: { unit, from: tFrom, to: tTo, points: trendRows.map((r) => ({ date: r.bucket, created: Number(r.created), won: Number(r.won) })) },
+    bySource: (sourceRows as any[]).map((r) => {
+      const b = breakdownOf(r);
+      return {
+        source: r.source ?? null,
+        label: r.source ? SOURCE_LABELS[r.source as keyof typeof SOURCE_LABELS] ?? r.source : "Not set",
+        total: Number(r.total),
+        won: Number(r.won),
+        wonActive: b.active,
+        conversionRate: confirmedConversion(b.active, Number(r.total)),
+      };
+    }),
+    previous: prev && p
+      ? {
+          from: prev.from,
+          to: prev.to,
+          days: prev.days,
+          total: Number(p.total),
+          won: Number(p.won),
+          wonActive: Number(p.wonActive) || 0,
+          conversionRate: confirmedConversion(Number(p.wonActive) || 0, Number(p.total)),
+          orderValue: Math.round((Number(p.orderValueLive) || 0) * 100) / 100,
+        }
+      : null,
+    change: prev && p
+      ? {
+          total: changePercent(total, Number(p.total)),
+          wonActive: changePercent(won.active, Number(p.wonActive) || 0),
+        }
+      : null,
+  };
+};
+
+/**
+ * Everyone in the caller's scope who owns at least one lead (any date or
+ * source) — the dashboard's owner filter. Admin: company; manager: self +
+ * team; employee: self.
+ */
+export const getDashboardOwners = async (caller: Caller) => {
+  const scope = await scopeOf(caller);
+  const { where, replacements } = buildWhere(scope, { statuses: null, ownerId: null, source: null, from: null, to: null, search: null, followUp: null, page: 1, limit: 1 }, todayIST());
+  const rows: any[] = await sequelize.query(
+    `SELECT u."id", u."firstName", u."lastName", u."email", u."role", COUNT(*)::int AS "leads"
+       FROM "leads" l JOIN "users" u ON u."id" = l."ownerId"
+      WHERE ${where}
+      GROUP BY u."id", u."firstName", u."lastName", u."email", u."role"
+      ORDER BY u."firstName" ASC, u."lastName" ASC, u."id" ASC`,
+    { replacements, type: QueryTypes.SELECT }
+  );
+  return rows.map((r) => ({ id: Number(r.id), name: fullName(r), role: r.role, leads: Number(r.leads) }));
+};
+
 export const getDashboard = async (caller: Caller, query: any, mineOnly = false) => {
   const scope = await scopeOf(caller);
   if (mineOnly) scope.ownerIds = [caller.userId];
-  const filters = parseListFilters({ ...query, status: undefined, search: undefined, followUp: undefined, page: 1, limit: 1 });
+  const filters = parseListFilters({
+    ...query, status: undefined, search: undefined, followUp: undefined, order: undefined, stuck: undefined, page: 1, limit: 1,
+  });
   const today = todayIST();
   const { where, replacements } = buildWhere(scope, filters, today);
+  // Manager (team view): conversion counts only won leads whose sale order is
+  // live, and the page gets the extra insights block. Admin / employee / the
+  // "mine" view keep the existing rules and shape.
+  const managerView = isManager(caller) && !mineOnly;
+  // Confirmed-order conversion: the manager team view, or ?conversion=confirmed
+  // (web employee dashboard). Without the flag the old rule stays (mobile).
+  const confirmedRule = usesConfirmedConversion(managerView, query);
+  // Manager: order value = live (non-draft) orders only, so sort by that too.
+  const perfSort = managerView && query?.perfSort === "orderValue" ? `"orderValueLive"` : PERF_SORTS[String(query?.perfSort ?? "")] ?? null;
+  const perfDir = String(query?.perfDir ?? "").toLowerCase() === "asc" ? "ASC" : "DESC";
   // Employee performance is paged only when the caller asks (?perfPage=N, 10
   // rows a page); without it the full list is returned as before (mobile).
   const perfPaged = query?.perfPage !== undefined && query?.perfPage !== "";
@@ -786,7 +974,9 @@ export const getDashboard = async (caller: Caller, query: any, mineOnly = false)
       `SELECT
          COALESCE(SUM(CASE WHEN l."status" = 'won' AND q."status" NOT IN ('cancelled', 'deleted', 'rejected') THEN ${orderValueSql("q")} ELSE 0 END), 0)::float AS "orderValue",
          COUNT(*) FILTER (WHERE l."status" IN ('new', 'contacted', 'interested') AND l."nextFollowUpDate" = :today)::int AS "dueToday",
-         COUNT(*) FILTER (WHERE l."status" IN ('new', 'contacted', 'interested') AND l."nextFollowUpDate" < :today)::int AS "overdue"
+         COUNT(*) FILTER (WHERE l."status" IN ('new', 'contacted', 'interested') AND l."nextFollowUpDate" < :today)::int AS "overdue",
+         COUNT(*) FILTER (WHERE l."status" IN ('new', 'contacted', 'interested') AND l."nextFollowUpDate" IS NULL)::int AS "noFollowUp",
+         ${WON_BREAKDOWN_SQL}
        FROM "leads" l LEFT JOIN "quotations" q ON q."id" = l."salesOrderId"
        WHERE ${where}`,
       { replacements, type: QueryTypes.SELECT }
@@ -799,11 +989,12 @@ export const getDashboard = async (caller: Caller, query: any, mineOnly = false)
                   COUNT(*) FILTER (WHERE l."status" = 'won')::int AS "won",
                   COUNT(*) FILTER (WHERE l."status" = 'lost')::int AS "lost",
                   COUNT(*) FILTER (WHERE l."status" IN ('new', 'contacted', 'interested'))::int AS "open",
-                  COALESCE(SUM(CASE WHEN l."status" = 'won' AND q."status" NOT IN ('cancelled', 'deleted', 'rejected') THEN ${orderValueSql("q")} ELSE 0 END), 0)::float AS "orderValue"
+                  COALESCE(SUM(CASE WHEN l."status" = 'won' AND q."status" NOT IN ('cancelled', 'deleted', 'rejected') THEN ${orderValueSql("q")} ELSE 0 END), 0)::float AS "orderValue",
+                  ${WON_BREAKDOWN_SQL}
              FROM "leads" l JOIN "users" u ON u."id" = l."ownerId" LEFT JOIN "quotations" q ON q."id" = l."salesOrderId"
             WHERE ${where}
             GROUP BY l."ownerId", u."firstName", u."lastName", u."email", u."role"
-            ORDER BY "won" DESC, "total" DESC, l."ownerId" ASC
+            ORDER BY ${perfSort ? `${perfSort} ${perfDir}, ` : ""}"won" DESC, "total" DESC, l."ownerId" ASC
             ${perfPaged ? "LIMIT :perfLimit OFFSET :perfOffset" : ""}`,
           { replacements: { ...replacements, perfLimit: PERF_PAGE_SIZE, perfOffset: (perfPage - 1) * PERF_PAGE_SIZE }, type: QueryTypes.SELECT }
         ),
@@ -817,14 +1008,59 @@ export const getDashboard = async (caller: Caller, query: any, mineOnly = false)
     if (r.status in counts) counts[r.status as LeadStatus] = Number(r.count) || 0;
   });
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  const wonBreakdown = breakdownOf(totals);
+  const insights = managerView ? await getManagerInsights(scope, filters, today, total, wonBreakdown) : null;
+  // Manager team view: who has open leads with no follow-up date, or Won leads
+  // with no sales order yet (same rules as followUps.none / wonBreakdown.none).
+  const attention: any[] = managerView
+    ? ((await sequelize.query(
+        `SELECT l."ownerId", u."firstName", u."lastName",
+                COUNT(*) FILTER (WHERE l."status" IN ('new', 'contacted', 'interested') AND l."nextFollowUpDate" IS NULL)::int AS "noFollowUp",
+                COUNT(*) FILTER (WHERE l."status" = 'won' AND q."id" IS NULL)::int AS "wonNoOrder"
+           FROM "leads" l JOIN "users" u ON u."id" = l."ownerId" LEFT JOIN "quotations" q ON q."id" = l."salesOrderId"
+          WHERE ${where}
+          GROUP BY l."ownerId", u."firstName", u."lastName"
+         HAVING COUNT(*) FILTER (WHERE l."status" IN ('new', 'contacted', 'interested') AND l."nextFollowUpDate" IS NULL) > 0
+             OR COUNT(*) FILTER (WHERE l."status" = 'won' AND q."id" IS NULL) > 0
+          ORDER BY 4 DESC, 5 DESC, l."ownerId" ASC
+          LIMIT 50`,
+        { replacements, type: QueryTypes.SELECT }
+      )) as any[])
+    : [];
+  // Employee web view (?conversion=confirmed, not the manager team view): Lost
+  // reasons from the latest Lost status change of each Lost lead in range.
+  const lostReasons =
+    confirmedRule && !managerView && counts.lost > 0
+      ? lostReasonBreakdown(
+          ((await sequelize.query(
+            `SELECT DISTINCT ON (h."leadId") h."meta"->>'note' AS "note"
+               FROM "lead_history" h JOIN "leads" l ON l."id" = h."leadId"
+              WHERE ${where} AND l."status" = 'lost' AND h."event" = 'STATUS_CHANGE' AND h."newValue" = 'lost'
+              ORDER BY h."leadId", h."changedAt" DESC`,
+            { replacements, type: QueryTypes.SELECT }
+          )) as any[]).map((r) => r.note)
+        )
+      : null;
   return {
     filters: { from: filters.from, to: filters.to, owner: filters.ownerId, source: filters.source },
     today,
     total,
     counts,
-    conversionRate: conversionRate(counts.won, total),
-    orderValue: Math.round((Number(totals?.orderValue) || 0) * 100) / 100,
-    followUps: { dueToday: Number(totals?.dueToday) || 0, overdue: Number(totals?.overdue) || 0 },
+    conversionRate: confirmedRule ? confirmedConversion(wonBreakdown.active, total) : conversionRate(counts.won, total),
+    orderValue: Math.round((Number(confirmedRule ? totals?.orderValueLive : totals?.orderValue) || 0) * 100) / 100,
+    followUps: { dueToday: Number(totals?.dueToday) || 0, overdue: Number(totals?.overdue) || 0, none: Number(totals?.noFollowUp) || 0 },
+    ...(confirmedRule ? { conversionRule: "won_with_live_order", wonBreakdown, orderValueDraft: draftOrderValue(totals?.orderValue, totals?.orderValueLive) } : {}),
+    ...(managerView ? { insights } : {}),
+    ...(managerView
+      ? {
+          attention: attention.map((r) => ({
+            owner: { id: Number(r.ownerId), name: [r.firstName, r.lastName].filter(Boolean).join(" ").trim() || `User ${r.ownerId}` },
+            noFollowUp: Number(r.noFollowUp) || 0,
+            wonNoOrder: Number(r.wonNoOrder) || 0,
+          })),
+        }
+      : {}),
+    ...(lostReasons ? { lostReasons } : {}),
     employeePerformance: perfRows.map((r) => ({
       ownerId: Number(r.ownerId),
       name: fullName(r),
@@ -833,11 +1069,96 @@ export const getDashboard = async (caller: Caller, query: any, mineOnly = false)
       won: Number(r.won),
       lost: Number(r.lost),
       open: Number(r.open),
-      conversionRate: conversionRate(Number(r.won), Number(r.total)),
-      orderValue: Math.round((Number(r.orderValue) || 0) * 100) / 100,
+      conversionRate: managerView ? confirmedConversion(Number(r.wonActive), Number(r.total)) : conversionRate(Number(r.won), Number(r.total)),
+      orderValue: Math.round((Number(managerView ? r.orderValueLive : r.orderValue) || 0) * 100) / 100,
+      ...(managerView ? { wonBreakdown: breakdownOf(r) } : {}),
     })),
     ...(perfPaged ? { employeePerformancePagination: pageOf(perfPage, PERF_PAGE_SIZE, showPerf ? Number(perfCount[0]?.total) || 0 : 0) } : {}),
   };
+};
+
+// ── Dashboard export (Excel) ─────────────────────────────────────────────
+
+/**
+ * The dashboard as Excel: the cards, by source and per owner, for the same
+ * scope and filters as GET /leads/dashboard (admin / manager, like the lead export).
+ */
+export const exportDashboard = async (caller: Caller, query: any): Promise<{ buffer: Buffer; fileName: string }> => {
+  if (!isAdmin(caller) && !isManager(caller)) throw new ServiceError("Only an admin or manager can export the dashboard", 403);
+  const d: any = await getDashboard(caller, { ...query, perfPage: undefined });
+  const inr = "#,##0.00";
+  const wb = new ExcelJS.Workbook();
+  wb.creator = "SalesVera";
+
+  const s = wb.addWorksheet("Summary");
+  s.columns = [{ header: "Figure", key: "k", width: 36 }, { header: "Value", key: "v", width: 20 }];
+  s.getRow(1).font = { bold: true };
+  const f = d.filters;
+  const owner = f.owner ? d.employeePerformance.find((r: any) => r.ownerId === f.owner)?.name ?? `#${f.owner}` : "Whole team";
+  const rows: [string, any, string?][] = [
+    ["From", f.from ?? "All time"],
+    ["To", f.to ?? "Today"],
+    ["Owner", owner],
+    ["Source", f.source ? SOURCE_LABELS[f.source as keyof typeof SOURCE_LABELS] ?? f.source : "All sources"],
+    ["Total leads", d.total],
+    ["New", d.counts.new],
+    ["Contacted", d.counts.contacted],
+    ["Interested", d.counts.interested],
+    ["Won", d.counts.won],
+    ["Lost", d.counts.lost],
+  ];
+  if (d.wonBreakdown) {
+    rows.push(
+      ["Won – live sales order", d.wonBreakdown.active],
+      ["Won – draft order (not counted)", d.wonBreakdown.draft],
+      ["Won – order cancelled", d.wonBreakdown.cancelled],
+      ["Won – no sales order", d.wonBreakdown.none],
+    );
+  }
+  rows.push(
+    [d.wonBreakdown ? "Conversion % (won with live order ÷ total)" : "Conversion % (won ÷ total)", d.conversionRate],
+    [d.wonBreakdown ? "Order value from leads (₹, live orders, no drafts)" : "Order value from leads (₹)", d.orderValue, inr],
+    ["Follow-ups due today", d.followUps.dueToday],
+    ["Overdue follow-ups", d.followUps.overdue],
+  );
+  if (d.insights) {
+    rows.push([`Stuck leads (no activity ${d.insights.stuckDays}+ days)`, d.insights.stuck], ["Average days to win", d.insights.avgDaysToWin ?? "—"]);
+    if (d.insights.previous) {
+      const p = d.insights.previous;
+      rows.push([`Previous period (${p.from} to ${p.to}) – total leads`, p.total], ["Previous period – conversion %", p.conversionRate], ["Previous period – order value (₹)", p.orderValue, inr]);
+    }
+  }
+  rows.forEach(([k, v, fmt]) => {
+    const row = s.addRow({ k, v });
+    if (fmt) row.getCell(2).numFmt = fmt;
+  });
+
+  if (d.insights?.bySource?.length) {
+    const ws = wb.addWorksheet("By source");
+    ws.columns = [
+      { header: "Source", key: "label", width: 18 }, { header: "Leads", key: "total", width: 10 }, { header: "Won", key: "won", width: 10 },
+      { header: "Won – live order", key: "wonActive", width: 16 }, { header: "Conversion %", key: "conversionRate", width: 14 },
+    ];
+    ws.getRow(1).font = { bold: true };
+    d.insights.bySource.forEach((r: any) => ws.addRow(r));
+  }
+
+  if (d.employeePerformance.length) {
+    const ws = wb.addWorksheet("By owner");
+    ws.columns = [
+      { header: "Owner", key: "name", width: 26 }, { header: "Role", key: "role", width: 12 }, { header: "Leads", key: "total", width: 10 },
+      { header: "Open", key: "open", width: 10 }, { header: "Won", key: "won", width: 10 },
+      ...(d.wonBreakdown ? [{ header: "Live orders", key: "live", width: 12 }] : []),
+      { header: "Lost", key: "lost", width: 10 },
+      { header: "Conversion %", key: "conversionRate", width: 14 }, { header: "Order value (₹)", key: "orderValue", width: 16 },
+    ];
+    ws.getRow(1).font = { bold: true };
+    d.employeePerformance.forEach((r: any) => ws.addRow({ ...r, live: r.wonBreakdown?.active }));
+    ws.getColumn("orderValue").numFmt = inr;
+  }
+
+  const buffer = Buffer.from(await wb.xlsx.writeBuffer());
+  return { buffer, fileName: `lead-dashboard-${todayIST()}.xlsx` };
 };
 
 // ── Excel export ─────────────────────────────────────────────────────────
@@ -924,7 +1245,7 @@ export const getLeadSalesOrder = async (caller: Caller, leadId: number) => {
 /** What the sale order form should start with: the client and the lead's items at today's prices. */
 export const getSalesOrderPrefill = async (caller: Caller, leadId: number) => {
   const details = await getLeadDetails(caller, leadId);
-  if (details.salesOrder) {
+  if (details.salesOrder && !mayReorder(details.status, details.salesOrder.id, details.salesOrder.status)) {
     throw new ServiceError("A sales order was already created from this lead", 409, { code: "LEAD_ALREADY_WON", salesOrderId: details.salesOrder.id });
   }
   const c: any = details.customer ?? {};
@@ -971,7 +1292,12 @@ export const createSalesOrderFromLead = async (caller: Caller, leadId: number, b
     // Row lock: a double tap or two people at once — the second waits, then
     // sees the lead already has its order and is refused; no second order is created.
     const lead = await findVisibleLead(caller, leadId, transaction, true);
-    if (lead.salesOrderId) {
+    // A Won lead whose order was cancelled / rejected / deleted may get a new one;
+    // the old order stays (and keeps its link to this lead in its own document).
+    const previous: any = lead.salesOrderId
+      ? await Quotations.findOne({ where: { id: lead.salesOrderId, companyId: lead.companyId }, attributes: ["id", "quotationNumber", "status"], transaction })
+      : null;
+    if (lead.salesOrderId && !(previous && mayReorder(lead.status, lead.salesOrderId, previous.status))) {
       throw new ServiceError("A sales order was already created from this lead", 409, { code: "LEAD_ALREADY_WON", salesOrderId: lead.salesOrderId });
     }
     const customer = await loadCustomerInCompany(caller, lead.companyId, lead.customerId, transaction);
@@ -1005,7 +1331,15 @@ export const createSalesOrderFromLead = async (caller: Caller, leadId: number, b
 
     const prev = lead.status;
     await lead.update({ status: "won", salesOrderId: order.id, wonAt: lead.wonAt ?? new Date() }, { transaction });
-    if (prev === "won") {
+    if (previous) {
+      // New order in place of a dead one: the history keeps both numbers.
+      await addHistory(lead, "UPDATED", caller.userId, null, "salesOrder",
+        {
+          salesOrderId: order.id, quotationNumber,
+          previousSalesOrderId: previous.id, previousQuotationNumber: previous.quotationNumber, previousStatus: previous.status,
+          changes: { salesOrder: { from: `${previous.quotationNumber} (${previous.status})`, to: quotationNumber } },
+        }, transaction);
+    } else if (prev === "won") {
       // Already marked Won by hand: only the order is new.
       await addHistory(lead, "UPDATED", caller.userId, null, "salesOrder",
         { salesOrderId: order.id, quotationNumber, changes: { salesOrder: { from: null, to: quotationNumber } } }, transaction);

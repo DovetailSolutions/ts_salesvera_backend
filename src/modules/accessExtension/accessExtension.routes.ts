@@ -29,6 +29,15 @@ router.get(
   authorizeRoles(...OWNER_AND_ADMIN),
   AccessExtensionController.getMyAccessStatus
 );
+// Managers and employees: a read-only "access ends on <date>" notice for the
+// last days before expiry (they can't request; the banner says to contact
+// the account owner).
+router.get(
+  "/access-notice",
+  tokenCheck,
+  authorizeRoles("manager", "employee"),
+  AccessExtensionController.getAccessNotice
+);
 router.post(
   "/access-extension-requests",
   tokenCheck,
@@ -40,6 +49,14 @@ router.get(
   tokenCheck,
   authorizeRoles(...OWNER_AND_ADMIN),
   AccessExtensionController.listMyExtensionRequests
+);
+// Withdraw a still-pending request of the caller's own tenant. Not a grant:
+// it only ends an ask, so owner and admin may both do it.
+router.post(
+  "/access-extension-requests/:id/cancel",
+  tokenCheck,
+  authorizeRoles(...OWNER_AND_ADMIN),
+  AccessExtensionController.cancelExtensionRequest
 );
 
 router.get(

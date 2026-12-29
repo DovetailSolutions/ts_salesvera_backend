@@ -5,8 +5,12 @@ import { hasCompanyAccess } from "../shared/companyAccess";
 import { getISTDateString } from "../shared/dateUtils";
 import { getCompanyScopedChildUserIdsFast } from "../shared/userHierarchy";
 import * as CompanyRepo from "./company.repository";
+import { User } from "../../config/dbConnection";
 import * as SetupTracking from "../setupTracking/setupTracking.service";
 import * as SubscriptionLimit from "../subscription/subscriptionLimit.service";
+
+import { normalizeWebsite } from "./company.website";
+export { normalizeWebsite };
 
 // ============================================================
 // Company service — validation + orchestration. Byte-for-byte port of the
@@ -43,7 +47,8 @@ export const addCompany = async (userId: number, role: any, body: any) => {
   if (!companyPhone || companyPhone.length < 8) throw new ServiceError("Valid company phone is required");
   if (gst && gst.length !== 15) throw new ServiceError("GST must be 15 characters");
   if (pan && pan.length !== 10) throw new ServiceError("PAN must be 10 characters");
-  if (website && !/^https?:\/\/.+/.test(website)) throw new ServiceError("Website must be a valid URL");
+  const websiteUrl = normalizeWebsite(website);
+  if (websiteUrl === null) throw new ServiceError("Website must be a valid address, like www.example.com");
   if (bankIfsc && !/^[A-Z]{4}0[A-Z0-9]{6}$/.test(bankIfsc)) throw new ServiceError("Invalid IFSC code");
   if (upiId && !/^[\w.-]+@[\w.-]+$/.test(upiId)) throw new ServiceError("Invalid UPI ID");
 
@@ -84,7 +89,7 @@ export const addCompany = async (userId: number, role: any, body: any) => {
     targetUserId ? Number(targetUserId) : null,
     () => CompanyRepo.createCompany({
       companyName, legalName, registrationNo, gst, pan, industry, companySize,
-      website, companyEmail, companyPhone, city, timezone, currency,
+      website: websiteUrl, companyEmail, companyPhone, city, timezone, currency,
       bankAccountHolder, bankName, bankAccountNumber, bankIfsc, bankBranchName,
       bankAccountType, bankMicr, upiId, state, country, zipcode,
       payrollCycle, lateMarkAfter, autoHalfDayAfter,
@@ -207,6 +212,13 @@ export const updateCompany = async (id: string, userId: number, body: any, role?
   if (!company) throw new ServiceError("Company not found");
 
   const payload = { ...body };
+  // A website that isn't being changed is left as saved (older rows may not
+  // pass today's check); a new one is checked and cleaned up.
+  if (payload.website !== undefined && String(payload.website ?? "").trim() !== String((company as any).website ?? "").trim()) {
+    const websiteUrl = normalizeWebsite(payload.website);
+    if (websiteUrl === null) throw new ServiceError("Website must be a valid address, like www.example.com");
+    payload.website = websiteUrl;
+  }
   if (typeof payload.companyWorkingDays === "string") {
     try { payload.companyWorkingDays = JSON.parse(payload.companyWorkingDays); } catch {}
   }
@@ -414,12 +426,23 @@ export const getCompanyAdmins = async (companyIdParam: string, userId: number) =
   return CompanyRepo.findCompanyAdmins(Number(companyIdParam));
 };
 
-export const deleteCompany = async (id: string, userId: number, role?: string) => {
+const sameCompanyName = (a: unknown, b: unknown) =>
+  String(a ?? "").trim().replace(/\s+/g, " ").toLowerCase() === String(b ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+
+export const deleteCompany = async (id: string, userId: number, role?: string, confirmName?: unknown) => {
   if (!id) throw new ServiceError("Company id is required");
   if (isNaN(Number(id))) throw new ServiceError("Company id must be a number");
 
   const company = await CompanyRepo.findCompanyOwnedBy(id, userId);
   if (!company) throw new ServiceError("Company not found");
+
+  // Typed confirmation (Companies page): the exact company name must be sent.
+  // Required for super_admin, whose only route to this is that page; checked
+  // for anyone else who sends it.
+  const mustConfirm = role === "super_admin";
+  if ((mustConfirm || confirmName !== undefined) && !sameCompanyName(confirmName, (company as any).companyName)) {
+    throw new ServiceError("Type the company's exact name to confirm deleting it.", 400, { code: "CONFIRM_NAME_MISMATCH" });
+  }
 
   // FIX: this used to destroy the company unconditionally. Block instead,
   // with a clear message, until the company is actually empty — see
@@ -652,10 +675,21 @@ export const getVehicleAllowanceRateInfo = async (
     CompanyRepo.findVehicleAllowanceRateHistory(callerCompanyId),
   ]);
 
+  // Who set each rate, so the history shows "changed by" (names only).
+  const creatorIds: number[] = [...new Set<number>(historyRows.map((r: any) => Number(r.createdBy)).filter((id: number) => Number.isFinite(id) && id > 0))];
+  const creators: any[] = creatorIds.length
+    ? await User.findAll({ where: { id: creatorIds }, attributes: ["id", "firstName", "lastName", "email"] })
+    : [];
+  const nameById = new Map(creators.map((u) => [Number(u.id), [u.firstName, u.lastName].filter(Boolean).join(" ") || u.email]));
+  const withCreator = (row: any) => {
+    const pub = toPublicRate(row);
+    return { ...pub, createdByName: pub.createdBy != null ? nameById.get(Number(pub.createdBy)) ?? null : null };
+  };
+
   return {
     currentRate: currentRow ? toPublicRate(currentRow) : null,
     scheduledRate: scheduledRow ? toPublicRate(scheduledRow) : null,
-    history: historyRows.map(toPublicRate),
+    history: historyRows.map(withCreator),
   };
 };
 

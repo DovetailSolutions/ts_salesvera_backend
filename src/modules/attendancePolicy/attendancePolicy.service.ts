@@ -2,7 +2,9 @@ import { Op } from "sequelize";
 import { ServiceError } from "../shared/serviceError";
 import { hasCompanyAccess } from "../shared/companyAccess";
 import { getISTDateString, parseISTTime, formatISTTime } from "../shared/dateUtils";
-import { Shift, CompanyLeave } from "../../config/dbConnection";
+import { Shift, CompanyLeave, Company, User } from "../../config/dbConnection";
+import * as AttendanceSecurity from "../attendanceSecurity/attendanceSecurity.service";
+import { getCompanyScopedChildUserIdsFast, dropFellowAdmins } from "../shared/userHierarchy";
 import { AttendancePolicy } from "./attendancePolicy.model";
 import { DEFAULT_POLICY_CONFIG, validatePolicy, isFlexibleTiming, AttendanceMode, AttendancePolicyConfig } from "./attendancePolicy.config";
 import { classifyAttendanceDay, ClassifierShift } from "./attendancePolicy.classifier";
@@ -29,10 +31,17 @@ export interface ResolvedPolicy {
 }
 
 const WRITE_ROLES = ["admin", "user", "super_admin"]; // admin, company owner
-// Managers don't manage attendance policies, so they can't read them here
-// either; employees and managers still see their own rules through
-// getMyPolicySummary below.
-const READ_ROLES = WRITE_ROLES;
+// Managers can view the rules in force for their company (read-only, never
+// save / cancel); employees see their own rules through getMyPolicySummary.
+const READ_ROLES = [...WRITE_ROLES, "manager"];
+
+// A shift-level row marked this way means "from this date the shift follows
+// the company-wide policy again" — appended like any other version, so the
+// history of which rule applied when is kept (no row is ever edited). The
+// table only allows mode strict/flexible (CHECK constraint, migration 0035),
+// so the marker lives in the JSONB config; the API shows it as mode "inherit".
+export const INHERIT_MODE = "inherit";
+export const isInheritRow = (row: any): boolean => row?.mode === INHERIT_MODE || row?.config?.inheritsCompany === true;
 
 const requireCompany = async (actor: PolicyActor, write: boolean): Promise<number> => {
   const allowed = write ? WRITE_ROLES : READ_ROLES;
@@ -72,7 +81,7 @@ export const resolvePolicy = async (
       where: { companyId, shiftId, effectiveFrom: { [Op.lte]: date } },
       order,
     });
-    if (forShift) return toResolved(forShift);
+    if (forShift && !isInheritRow(forShift)) return toResolved(forShift);
   }
   const companyWide = await AttendancePolicy.findOne({
     where: { companyId, shiftId: null, effectiveFrom: { [Op.lte]: date } },
@@ -116,9 +125,10 @@ export const getPolicies = async (actor: PolicyActor) => {
   });
   const shifts: any[] = await Shift.findAll({
     where: { companyId },
-    attributes: ["id", "shiftName", "startTime", "endTime", "breakMinutes", "workingHours"],
+    attributes: ["id", "shiftName", "startTime", "endTime", "breakMinutes", "workingHours", "fullDayHours", "halfDayAfter"],
     order: [["shiftName", "ASC"]],
   });
+  const company: any = await Company.findByPk(companyId, { attributes: ["id", "lateMarkAfter", "autoHalfDayAfter", "overtimeAllowed"] });
 
   // Currently effective version per scope (company-wide + each shift) and
   // any not-yet-effective (scheduled) versions.
@@ -134,17 +144,77 @@ export const getPolicies = async (actor: PolicyActor) => {
   const leaveTypes: any[] = await CompanyLeave.findAll({ where: { companyId }, attributes: ["leaveName"] });
   const compOffLeaveTypeExists = leaveTypes.some((t) => String(t.leaveName || "").trim().toLowerCase() === "comp off");
 
+  // Who saved each version (names only).
+  const creatorIds = [...new Set<number>(rows.map((r) => Number(r.createdBy)).filter((id: number) => Number.isFinite(id) && id > 0))];
+  const creators: any[] = creatorIds.length ? await User.findAll({ where: { id: creatorIds }, attributes: ["id", "firstName", "lastName", "email"] }) : [];
+  const nameById = new Map(creators.map((u) => [Number(u.id), [u.firstName, u.lastName].filter(Boolean).join(" ") || u.email]));
+
+  // "What changed": each version against the one before it in the same scope.
+  const prevInScope = new Map<number, any>();
+  const chronological = [...rows].sort((a, b) => (String(a.effectiveFrom) === String(b.effectiveFrom) ? a.id - b.id : String(a.effectiveFrom) < String(b.effectiveFrom) ? -1 : 1));
+  const lastByScope: Record<string, any> = {};
+  for (const r of chronological) {
+    const key = r.shiftId == null ? "company" : String(r.shiftId);
+    if (lastByScope[key]) prevInScope.set(r.id, lastByScope[key]);
+    lastByScope[key] = r;
+  }
+
+  const publicRow = (r: any) => {
+    const key = r.shiftId == null ? "company" : String(r.shiftId);
+    const inherit = isInheritRow(r);
+    const prev = prevInScope.get(r.id);
+    return {
+      ...(inherit
+        ? { id: r.id, mode: INHERIT_MODE, config: null, shiftId: r.shiftId ?? null, effectiveFrom: String(r.effectiveFrom).slice(0, 10) }
+        : toResolved(r)),
+      createdBy: r.createdBy,
+      createdByName: r.createdBy != null ? nameById.get(Number(r.createdBy)) ?? null : null,
+      createdAt: r.createdAt,
+      changes: prev ? describeChanges(asVersion(prev), asVersion(r)) : null,
+      status: String(r.effectiveFrom) > today ? "scheduled" : effective[key]?.id === r.id ? "active" : "superseded",
+    };
+  };
+
+  // Staff per shift (team members of this company), for "this change
+  // affects N staff" in the save confirmation.
+  const staffIds = await dropFellowAdmins(Number(actor.userId), await getCompanyScopedChildUserIdsFast(Number(actor.userId), companyId)).catch(() => [] as number[]);
+  const staff: any[] = staffIds.length
+    ? await User.findAll({ where: { id: staffIds, role: ["employee", "manager"] }, attributes: ["id", "shiftId"] })
+    : [];
+  const staffByShift: Record<string, number> = { none: 0 };
+  for (const u of staff) {
+    const k = u.shiftId != null ? String(u.shiftId) : "none";
+    staffByShift[k] = (staffByShift[k] || 0) + 1;
+  }
+
   return {
     defaults: DEFAULT_POLICY_CONFIG,
+    canEdit: WRITE_ROLES.includes(actor.role),
     compOffLeaveTypeExists,
     shifts,
-    effective: Object.fromEntries(Object.entries(effective).map(([k, r]) => [k, toResolved(r)])),
-    history: rows.map((r) => ({
-      ...toResolved(r),
-      createdBy: r.createdBy,
-      createdAt: r.createdAt,
-      status: String(r.effectiveFrom) > today ? "scheduled" : effective[r.shiftId == null ? "company" : String(r.shiftId)]?.id === r.id ? "active" : "superseded",
-    })),
+    staffTotal: staff.length,
+    staffByShift,
+    // The rules attendance really follows while no policy is saved (the
+    // same functions punch-out uses — see attendance.service.ts).
+    legacy: {
+      lateGraceMinutes: Number(company?.lateMarkAfter) || 0,
+      autoHalfDayAfterMinutes: Number(company?.autoHalfDayAfter) || null,
+      overtimeAllowed: !!company?.overtimeAllowed,
+      missedPunchOut: "Punched out automatically at 11:59 PM; only the time inside the shift counts",
+      shifts: shifts.map((s) => {
+        const full = Number(s.fullDayHours) > 0 ? Number(s.fullDayHours) : 8;
+        const half = Number(s.halfDayAfter) > 0 ? Number(s.halfDayAfter) : Number(company?.autoHalfDayAfter) > 0 ? Number(company.autoHalfDayAfter) / 60 : full / 2;
+        return { shiftId: s.id, fullDayHours: full, halfDayHours: Math.round(half * 100) / 100, shortBelowHours: Math.min(3, Math.round(half * 100) / 100) };
+      }),
+      noShift: (() => {
+        const half = Number(company?.autoHalfDayAfter) > 0 ? Number(company.autoHalfDayAfter) / 60 : 4;
+        return { fullDayHours: 8, halfDayHours: Math.round(half * 100) / 100, shortBelowHours: Math.min(3, Math.round(half * 100) / 100) };
+      })(),
+    },
+    effective: Object.fromEntries(
+      Object.entries(effective).filter(([, r]) => !isInheritRow(r)).map(([k, r]) => [k, toResolved(r)])
+    ),
+    history: rows.map(publicRow),
   };
 };
 
@@ -160,6 +230,7 @@ export const savePolicy = async (actor: PolicyActor, body: any) => {
   // policy can't be used to re-label attendance that already happened.
   if (effectiveFrom < today) throw new ServiceError("Effective from date cannot be in the past");
 
+  const previous = await resolvePolicy(companyId, shiftId, effectiveFrom);
   const row = await AttendancePolicy.create({
     companyId,
     shiftId,
@@ -168,7 +239,95 @@ export const savePolicy = async (actor: PolicyActor, body: any) => {
     config,
     createdBy: Number(actor.userId),
   });
+  logPolicyEvent(actor, companyId, "ATTENDANCE_POLICY_SAVED", `Attendance policy saved for ${shiftId ? `shift #${shiftId}` : "the whole company"} from ${effectiveFrom}`, {
+    policyId: row.id, shiftId, effectiveFrom, mode,
+    changes: previous ? describeChanges(previous, { mode, config }) : null,
+  });
   return toResolved(row);
+};
+
+// ── Cancel / follow company ─────────────────────────────────────────────
+
+// A version that hasn't started yet never applied to any attendance, so
+// cancelling it removes the row; the audit log keeps a full copy of it.
+export const cancelScheduledPolicy = async (actor: PolicyActor, policyId: unknown) => {
+  const companyId = await requireCompany(actor, true);
+  const id = Number(policyId);
+  if (!Number.isInteger(id) || id <= 0) throw new ServiceError("Choose a policy version to cancel");
+  const row: any = await AttendancePolicy.findOne({ where: { id, companyId } });
+  if (!row) throw new ServiceError("This policy version was not found", 404);
+  const today = getISTDateString();
+  if (String(row.effectiveFrom) <= today) {
+    throw new ServiceError("Only a version that hasn't started yet can be cancelled. Save a new version to change the rules from a date.", 409);
+  }
+  const snapshot = { id: row.id, shiftId: row.shiftId ?? null, mode: isInheritRow(row) ? INHERIT_MODE : row.mode, effectiveFrom: String(row.effectiveFrom).slice(0, 10), config: row.config, createdBy: row.createdBy };
+  await row.destroy();
+  logPolicyEvent(actor, companyId, "ATTENDANCE_POLICY_CANCELLED", `Scheduled attendance policy (from ${snapshot.effectiveFrom}) cancelled`, { cancelled: snapshot });
+  return { cancelled: snapshot.id };
+};
+
+// From `effectiveFrom`, the shift stops having its own rules and follows the
+// company-wide policy again. Saved as a new version (mode "inherit").
+export const followCompanyPolicy = async (actor: PolicyActor, body: any) => {
+  const companyId = await requireCompany(actor, true);
+  const shiftId = await assertShiftInCompany(body?.shiftId, companyId);
+  if (!shiftId) throw new ServiceError("Choose the shift that should follow the company-wide policy");
+  const today = getISTDateString();
+  const effectiveFrom = body?.effectiveFrom ?? today;
+  if (!isDateOnly(effectiveFrom)) throw new ServiceError("Effective from must be a valid date (YYYY-MM-DD)");
+  if (effectiveFrom < today) throw new ServiceError("Effective from date cannot be in the past");
+  const latest: any = await AttendancePolicy.findOne({
+    where: { companyId, shiftId, effectiveFrom: { [Op.lte]: effectiveFrom } },
+    order: [["effectiveFrom", "DESC"], ["id", "DESC"]],
+  });
+  if (!latest || isInheritRow(latest)) {
+    throw new ServiceError("This shift already follows the company-wide policy on that date", 409);
+  }
+  const row = await AttendancePolicy.create({ companyId, shiftId, mode: "flexible", effectiveFrom, config: { inheritsCompany: true }, createdBy: Number(actor.userId) });
+  logPolicyEvent(actor, companyId, "ATTENDANCE_POLICY_FOLLOWS_COMPANY", `Shift #${shiftId} follows the company-wide policy from ${effectiveFrom}`, {
+    policyId: row.id, shiftId, effectiveFrom, replacedPolicyId: latest.id,
+  });
+  return { id: row.id, shiftId, effectiveFrom };
+};
+
+// A stored row as { mode, config } for comparing versions.
+const asVersion = (row: any) => (isInheritRow(row) ? { mode: INHERIT_MODE, config: null } : { mode: row.mode, config: row.config });
+
+const logPolicyEvent = (actor: PolicyActor, companyId: number, eventType: string, message: string, metadata: Record<string, any>) =>
+  AttendanceSecurity.logSecurityEvent({ userId: Number(actor.userId), actorId: Number(actor.userId), companyId, eventType, message, metadata });
+
+// Plain-language list of settings that differ between two versions.
+const LABELS: Record<string, string> = {
+  mode: "Attendance mode", fullDayHours: "Full day hours", halfDayHours: "Half day hours", shortDayHours: "Short day hours",
+  deductBreak: "Don't count break time", breakMinutesOverride: "Break time to subtract", lateGraceMinutes: "Late coming grace",
+  earlyDepartureGraceMinutes: "Early leaving grace", flexibleTiming: "Flexible timing", "lateCount.enabled": "Half day after repeated late coming",
+  "lateCount.every": "Late days per half day", "compOff.enabled": "Comp-off", "strict.countOnlyShiftHours": "Count only hours inside the shift",
+  "strict.lateBeyondMarksHalfDay.enabled": "Half day if very late", "strict.lateBeyondMarksHalfDay.minutes": "Very late limit",
+  "strict.earlyDepartureBeyondMarksHalfDay.enabled": "Half day if leaving very early", "strict.earlyDepartureBeyondMarksHalfDay.minutes": "Very early limit",
+  "punchIn.restrictToWindow": "Punch-in only near shift start", "punchIn.earlyMinutes": "Earliest punch-in", "punchIn.lateMinutes": "Latest punch-in",
+  "punchOut.beforeShiftEnd": "Punch-out before shift ends", "overtime.enabled": "Track overtime", "overtime.minimumMinutes": "Minimum overtime",
+  "missedPunchOut.action": "Forgot to punch out", "missedPunchOut.autoPunchOutAt": "Automatic punch-out time",
+  manualCorrectionRequiresReason: "Reason needed to edit attendance", "leave.halfDayAllowed": "Half-day leave",
+  "leave.shortLeaveAllowed": "Short leave", "leave.shortLeaveMaxMinutes": "Longest short leave", "leave.shortLeaveMaxPerMonth": "Short leaves per month",
+  "leave.shortLeaveCountsAsWorked": "Short leave counts as worked time", "leave.allowRequestAfterShiftStart": "Same-day requests after shift start",
+  "leave.sandwich": "Weekly offs & holidays during leave",
+};
+const flatten = (o: any, prefix = ""): Record<string, any> =>
+  Object.entries(o || {}).reduce((acc: Record<string, any>, [k, v]) => {
+    const key = prefix ? `${prefix}.${k}` : k;
+    if (v && typeof v === "object" && !Array.isArray(v)) Object.assign(acc, flatten(v, key));
+    else acc[key] = v;
+    return acc;
+  }, {});
+export const describeChanges = (prev: any, next: any): { field: string; label: string; from: any; to: any }[] => {
+  if (prev?.mode === INHERIT_MODE || next?.mode === INHERIT_MODE) {
+    return prev?.mode === next?.mode ? [] : [{ field: "mode", label: "Rules", from: prev?.mode === INHERIT_MODE ? "Company-wide" : "Own rules", to: next?.mode === INHERIT_MODE ? "Company-wide" : "Own rules" }];
+  }
+  const a = { mode: prev?.mode, ...flatten({ ...DEFAULT_POLICY_CONFIG, ...(prev?.config || {}) }) };
+  const b = { mode: next?.mode, ...flatten({ ...DEFAULT_POLICY_CONFIG, ...(next?.config || {}) }) };
+  return Object.keys(b)
+    .filter((k) => JSON.stringify(a[k as keyof typeof a]) !== JSON.stringify(b[k as keyof typeof b]))
+    .map((k) => ({ field: k, label: LABELS[k] || k, from: (a as any)[k] ?? null, to: (b as any)[k] ?? null }));
 };
 
 // Representative outcomes for the admin preview, run through the SAME

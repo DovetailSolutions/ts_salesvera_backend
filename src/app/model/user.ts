@@ -12,6 +12,7 @@ import {
 } from "sequelize";
 import bcrypt from "bcrypt";
 import { generateBusinessId } from "../../modules/shared/businessId.service";
+import { lowercaseEmail } from "./emailCase";
 
 // Only these three roles are in the Business ID rollout's agreed scope —
 // user/client/super_admin intentionally get no businessCode (stays null).
@@ -160,6 +161,7 @@ export const createUserModel = (sequelize: Sequelize) => {
       email: {
         type: DataTypes.STRING,
         allowNull: true,
+        set: lowercaseEmail("email"),
       },
       password: {
         type: DataTypes.STRING,

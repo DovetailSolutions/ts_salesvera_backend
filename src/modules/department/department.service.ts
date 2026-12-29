@@ -1,7 +1,7 @@
 import { ServiceError } from "../shared/serviceError";
 import { hasCompanyAccess } from "../shared/companyAccess";
-import { Op, fn, col, where as sqlWhere } from "sequelize";
-import { Branch, Department, User } from "../../config/dbConnection";
+import { Op, fn, col, where as sqlWhere, Transaction } from "sequelize";
+import { sequelize, Branch, Department, User } from "../../config/dbConnection";
 import {
   createDepartment,
   findDepartmentById,
@@ -42,20 +42,26 @@ const assertDepartmentAccess = async (department: any, userId: number, role?: st
 // One department name per company (case/space-insensitive): "Sales" and
 // "sales " are the same department. Checked on add and on rename.
 const normalizeName = (name: unknown) => String(name ?? "").trim().replace(/\s+/g, " ");
-const assertUniqueName = async (companyId: number | null, deptName: unknown, excludeId?: number) => {
+// One name per branch: "Sales" may exist in Branch A and Branch B (a department
+// assigned to several branches is one row per branch), never twice in one branch.
+const assertUniqueName = async (
+  companyId: number | null, branchId: unknown, deptName: unknown, excludeId?: number, transaction?: Transaction,
+) => {
   if (!companyId) return;
   const name = normalizeName(deptName);
   if (!name) return;
   const clash: any = await (Department as any).findOne({
     where: {
       companyId,
+      ...(branchId ? { branchId: Number(branchId) } : {}),
       ...(excludeId ? { id: { [Op.ne]: excludeId } } : {}),
       [Op.and]: [sqlWhere(fn("lower", fn("trim", col("deptName"))), name.toLowerCase())],
     },
     attributes: ["id", "deptName"],
+    transaction,
   });
   if (clash) {
-    throw new ServiceError(`A department named "${clash.deptName}" already exists in this company.`, 400, {
+    throw new ServiceError(`A department named "${clash.deptName}" already exists in this branch.`, 400, {
       code: "DUPLICATE_DEPARTMENT",
       departmentId: clash.id,
     });
@@ -93,9 +99,17 @@ export const addDepartment = async (userId: number, body: any) => {
   // every Department ends up correctly tenant-scoped instead of null.
   const branch = await requireValidBranch(branchId, companyId ? Number(companyId) : null);
   const resolvedCompanyId = companyId ? Number(companyId) : (branch.companyId ?? null);
-  await assertUniqueName(resolvedCompanyId, deptName);
-
-  return createDepartment({
+  // Check + create under a per-company lock: two "Sales" requests sent at the
+  // same moment (the Register Company form saves departments together, a
+  // double click, the mobile app) used to both pass the check and both insert.
+  return sequelize.transaction(async (transaction) => {
+    if (resolvedCompanyId) {
+      await sequelize.query("SELECT pg_advisory_xact_lock(hashtext(:key))", {
+        replacements: { key: `department-name:${resolvedCompanyId}:${Number(branchId)}` }, transaction,
+      });
+    }
+    await assertUniqueName(resolvedCompanyId, branchId, deptName, undefined, transaction);
+    return createDepartment({
     deptName: normalizeName(deptName),
     deptCode,
     deptHead,
@@ -109,6 +123,7 @@ export const addDepartment = async (userId: number, body: any) => {
     managerId,
     userId,
     companyId: resolvedCompanyId,
+    }, transaction);
   });
 };
 
@@ -127,14 +142,14 @@ export const updateDepartment = async (id: number, userId: number, role: string 
   }
 
   const d = department as any;
-  if (deptName !== undefined) {
-    // Only a real rename is checked — re-saving an existing (legacy duplicate)
-    // name unchanged must not block saving the rest of the form.
-    if (normalizeName(deptName).toLowerCase() !== normalizeName(d.deptName).toLowerCase()) {
-      await assertUniqueName(d.companyId ?? null, deptName, Number(d.id));
-    }
-    d.deptName = normalizeName(deptName);
+  // Only a real rename or a move to another branch is checked — re-saving an
+  // existing (legacy duplicate) name unchanged must not block the rest of the form.
+  const renamed = deptName !== undefined && normalizeName(deptName).toLowerCase() !== normalizeName(d.deptName).toLowerCase();
+  const moved = branchId !== undefined && branchId !== null && branchId !== "" && Number(branchId) !== Number(d.branchId);
+  if (renamed || moved) {
+    await assertUniqueName(d.companyId ?? null, moved ? branchId : d.branchId, deptName !== undefined ? deptName : d.deptName, Number(d.id));
   }
+  if (deptName !== undefined) d.deptName = normalizeName(deptName);
   if (deptCode !== undefined) d.deptCode = deptCode;
   if (deptHead !== undefined) d.deptHead = deptHead;
   if (branchId !== undefined) {

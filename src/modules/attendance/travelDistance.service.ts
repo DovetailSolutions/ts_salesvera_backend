@@ -1,5 +1,5 @@
 import { Op } from "sequelize";
-import { Attendance, Meeting, MeetingUser, MeetingCompany, SalesPersonTravelLog, User } from "../../config/dbConnection";
+import { Attendance, AttendanceAuditLog, Meeting, MeetingUser, MeetingCompany, SalesPersonTravelLog, User } from "../../config/dbConnection";
 import { calculateDrivingDistance, isValidCoordinate, DrivingDistanceResult } from "../../services/googleRoutes.service";
 import { findEffectiveVehicleAllowanceRateForDate } from "../company/company.service";
 import { ServiceError } from "../shared/serviceError";
@@ -99,6 +99,50 @@ export const recordTravelSegment = async (params: {
   return { log, result };
 };
 
+// ── Travel day status (attendance.distanceCalculationStatus, STRING(20)) ──
+//   calculated        full journey measured; allowance locked
+//   no_meetings       no completed meeting that day (0 km)
+//   failed            a leg couldn't be measured (Google failure / bad GPS)
+//   partial           forgotten punch-out or no punch-out location: the
+//                     meeting legs are saved, the last leg is missing, and
+//                     the allowance is HELD until an admin decides
+//   partial_approved  admin approved the held allowance (km x locked rate)
+//   partial_rejected  admin rejected it (allowance 0)
+//   (null)            never calculated — shown as "not_calculated"
+export const TRAVEL_STATUS = {
+  CALCULATED: "calculated",
+  NO_MEETINGS: "no_meetings",
+  FAILED: "failed",
+  PARTIAL: "partial",
+  PARTIAL_APPROVED: "partial_approved",
+  PARTIAL_REJECTED: "partial_rejected",
+} as const;
+
+// Statuses whose allowance is final and may be paid / claimed.
+export const FINAL_ALLOWANCE_STATUSES = new Set<string>([
+  TRAVEL_STATUS.CALCULATED,
+  TRAVEL_STATUS.NO_MEETINGS,
+  TRAVEL_STATUS.PARTIAL_APPROVED,
+  TRAVEL_STATUS.PARTIAL_REJECTED,
+]);
+
+// Statuses a recalculation may overwrite (null = never calculated). A final
+// status is never recalculated — its locked rate/allowance must not change.
+export const RECALCULABLE_STATUSES = new Set<string>([TRAVEL_STATUS.FAILED]);
+
+// A day closed without a punch-out: the missed punch-out job under a "mark
+// absent" policy ends the session but leaves punch_out empty (so no system
+// time is counted as work). For travel it is a closed day, not one in
+// progress — only a running session keeps status "present".
+export const isClosedWithoutPunchOut = (row: any): boolean =>
+  !!row?.punch_in && !row?.punch_out && !!row?.status && !OPEN_SESSION_STATUSES.includes(row.status);
+
+// Statuses of a session that is still running.
+export const OPEN_SESSION_STATUSES = ["present", "in"];
+
+// Closed either way (punched out, or closed without a punch-out).
+export const isClosedDay = (row: any): boolean => !!row?.punch_in && (!!row?.punch_out || isClosedWithoutPunchOut(row));
+
 // Daily travel summary (self-service and admin views share this)
 // companyId: optional — the caller's company from their token. When given it
 // is used for the rate lookup instead of the user's tenantId (see below).
@@ -114,7 +158,10 @@ export const getSalesPersonTravelSummary = async (userId: number, date: string, 
       "latitude_in", "longitude_in", "latitude_out", "longitude_out",
       "locationNameIn", "locationNameOut",
       "lastMeetingId", "finalLegDistanceKm", "totalTravelDistanceKm",
-      "vehicleAllowanceRateApplied", "vehicleAllowance", "distanceCalculationStatus",
+      "vehicleAllowanceRateApplied", "vehicleAllowance", "distanceCalculationStatus", "autoPunchedOut",
+      // Read-only context for explaining a day whose times were corrected
+      // after its travel was saved (the employee's Field Operations page).
+      "attendanceSource", "originalPunchIn", "originalPunchOut",
     ],
     // A day can hold several punch sessions; the latest one's travel total
     // already covers the whole day (meeting legs + its closing leg).
@@ -233,10 +280,39 @@ export const getSalesPersonTravelSummary = async (userId: number, date: string, 
       : 10;
   }
 
-  const vehicleAllowance =
-    attendance?.vehicleAllowance != null
-      ? Number(attendance.vehicleAllowance)
-      : Number((totalDistanceKm * vehicleAllowanceRateApplied).toFixed(2));
+  // Which state the day is in. Only a FINAL status carries a payable
+  // allowance; everything else returns vehicleAllowance null so no screen
+  // (or the Daily Travel expense claim, which reads this) can show or pay a
+  // guessed amount. A day still in progress gets an estimate in its own
+  // field, clearly separate from the payable one.
+  const storedStatus: string | null = attendance?.distanceCalculationStatus ?? null;
+  let dayStatus: string;
+  if (storedStatus) dayStatus = storedStatus;
+  else if (attendance && (attendance.punch_out || isClosedWithoutPunchOut(attendance))) dayStatus = "not_calculated";
+  else if (attendance && attendance.punch_in) dayStatus = "in_progress";
+  else dayStatus = segments.length > 0 ? "no_attendance" : "no_meetings";
+
+  const allowanceIsFinal = FINAL_ALLOWANCE_STATUSES.has(dayStatus);
+  const vehicleAllowance: number | null = allowanceIsFinal
+    ? Number(attendance?.vehicleAllowance ?? 0)
+    : null;
+  const estimatedAllowance: number | null = dayStatus === "in_progress"
+    ? Number((totalDistanceKm * vehicleAllowanceRateApplied).toFixed(2))
+    : null;
+  // A held (partial) day shows the amount waiting for approval.
+  const heldAllowance: number | null = dayStatus === TRAVEL_STATUS.PARTIAL && attendance?.totalTravelDistanceKm != null
+    ? Number((Number(attendance.totalTravelDistanceKm) * vehicleAllowanceRateApplied).toFixed(2))
+    : null;
+  // Distance: the stored day total once finalized; the live sum while in
+  // progress; nothing for a day that was never (or couldn't be) measured.
+  const reportedDistanceKm: number | null =
+    dayStatus === "not_calculated" || dayStatus === TRAVEL_STATUS.FAILED
+      ? null
+      : attendance?.totalTravelDistanceKm != null && storedStatus
+        ? Number(attendance.totalTravelDistanceKm)
+        : totalDistanceKm;
+  // Meetings started but never checked out — their next leg can't be measured.
+  const openMeetings = meetings.filter((m: any) => m.meetingTimeIn && !m.meetingTimeOut).length;
 
   // ── Human-readable labels (spec items 38/40/57) ───────────────────────
   // Meeting: customer/company name first, "Industrial Area, Mohali"-style
@@ -282,15 +358,48 @@ export const getSalesPersonTravelSummary = async (userId: number, date: string, 
     to: describePoint(s.toType, s.toId),
   }));
 
+  // Read-only: the decision on a held day (approved / rejected, when, by
+  // whom, the note) from attendance_audit_logs, so the person can see why.
+  // Changes no figure; a failed lookup just leaves it out.
+  let allowanceDecision: { action: string; at: Date; by: string | null; note: string | null } | null = null;
+  if (attendancePlain && (dayStatus === TRAVEL_STATUS.PARTIAL_APPROVED || dayStatus === TRAVEL_STATUS.PARTIAL_REJECTED)) {
+    try {
+      const ev: any = await AttendanceAuditLog.findOne({
+        where: { attendanceId: attendancePlain.id, eventType: { [Op.in]: ["TRAVEL_ALLOWANCE_APPROVED", "TRAVEL_ALLOWANCE_REJECTED"] } },
+        attributes: ["eventType", "actorId", "message", "createdAt"],
+        order: [["id", "DESC"]],
+      });
+      if (ev) {
+        const actor: any = ev.actorId ? await User.findByPk(ev.actorId, { attributes: ["id", "firstName", "lastName"] }) : null;
+        allowanceDecision = {
+          action: ev.eventType === "TRAVEL_ALLOWANCE_APPROVED" ? "approved" : "rejected",
+          at: ev.createdAt,
+          by: actor ? [actor.firstName, actor.lastName].filter(Boolean).join(" ") || null : null,
+          note: ev.message ?? null,
+        };
+      }
+    } catch (err) {
+      console.error("getSalesPersonTravelSummary: decision lookup failed (non-blocking):", err);
+    }
+  }
+
   return {
     attendance: attendancePlain,
     meetings: meetingsPlain,
     travelLogs,
     segments: segmentsWithLabels,
-    totalDistanceKm,
+    totalDistanceKm: reportedDistanceKm,
+    // Sum of the measured meeting legs, for the timeline (not a payable total).
+    measuredLegsKm: totalDistanceKm,
     vehicleAllowanceRateApplied,
     vehicleAllowance,
-    distanceCalculationStatus: attendance?.distanceCalculationStatus || (segments.length > 0 ? "calculated" : "no_meetings"),
+    estimatedAllowance,
+    heldAllowance,
+    allowanceIsFinal,
+    openMeetings,
+    allowanceDecision,
+    autoPunchedOut: !!attendance?.autoPunchedOut,
+    distanceCalculationStatus: dayStatus,
   };
 };
 
@@ -339,8 +448,14 @@ export const getSalesPersonTravelSummaryRange = async (
 
   const days = await Promise.all(dates.map((date) => getSalesPersonTravelSummary(userId, date, companyId)));
 
-  const totalDistanceKm = Number(days.reduce((acc, d) => acc + (d.totalDistanceKm || 0), 0).toFixed(3));
-  const totalVehicleAllowance = Number(days.reduce((acc, d) => acc + (d.vehicleAllowance || 0), 0).toFixed(2));
+  // Totals count only days whose distance/allowance is final, and say how
+  // many days were left out, so a range total is never silently short.
+  const finalDays = days.filter((d) => d.allowanceIsFinal);
+  const totalDistanceKm = Number(finalDays.reduce((acc, d) => acc + (Number(d.totalDistanceKm) || 0), 0).toFixed(3));
+  const totalVehicleAllowance = Number(finalDays.reduce((acc, d) => acc + (Number(d.vehicleAllowance) || 0), 0).toFixed(2));
+  const notCalculatedDays = days.filter((d) => d.distanceCalculationStatus === "not_calculated" || d.distanceCalculationStatus === TRAVEL_STATUS.FAILED).length;
+  const heldDays = days.filter((d) => d.distanceCalculationStatus === TRAVEL_STATUS.PARTIAL).length;
+  const heldAllowance = Number(days.reduce((acc, d) => acc + (Number(d.heldAllowance) || 0), 0).toFixed(2));
 
   return {
     startDate,
@@ -348,6 +463,9 @@ export const getSalesPersonTravelSummaryRange = async (
     days: days.map((d, idx) => ({ date: dates[idx], ...d })),
     totalDistanceKm,
     totalVehicleAllowance,
+    notCalculatedDays,
+    heldDays,
+    heldAllowance,
   };
 };
 

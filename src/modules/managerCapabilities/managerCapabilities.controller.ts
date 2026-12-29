@@ -66,3 +66,34 @@ export const getCompanyManagersList = async (req: Request, res: Response): Promi
   }
 };
 
+
+const callerOf = (req: Request) => {
+  const userData = req.userData as JwtPayload;
+  return {
+    id: Number(userData.userId),
+    role: userData.role as string | undefined,
+    companyId: (userData as any)?.companyId ? Number((userData as any).companyId) : null,
+  };
+};
+
+// POST /admin/manager-capabilities/:managerId/revoke-preview — read-only.
+export const getRevokePreview = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const c = callerOf(req);
+    const result = await ManagerCapabilitiesService.getRevokePreview(c.id, c.role, c.companyId, Number(req.params.managerId), req.body?.permissionIds);
+    createSuccess(res, "Revoke preview", result);
+  } catch (error) {
+    handleServiceError(res, error);
+  }
+};
+
+// GET /admin/manager-capabilities/:managerId/history
+export const getPermissionHistory = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const c = callerOf(req);
+    const result = await ManagerCapabilitiesService.getPermissionHistory(c.id, c.role, c.companyId, Number(req.params.managerId), Number(req.query.limit) || 30);
+    createSuccess(res, "Permission history", result);
+  } catch (error) {
+    handleServiceError(res, error);
+  }
+};

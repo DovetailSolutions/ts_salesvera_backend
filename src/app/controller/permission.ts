@@ -9,6 +9,35 @@ import { invalidatePermissionCache, invalidateCompanyPermissionCache } from "../
 import { PERMISSION_TEMPLATES } from "../../config/permissionTemplates";
 import { hasCompanyAccess } from "../../modules/shared/companyAccess";
 import { getCompanyScopedChildUserIds, getCompanyScopedChildUserIdsFast, getOrgWideUserIdsForCaller } from "../../modules/shared/userHierarchy";
+import { SetupAuditLog } from "../model/setupAuditLog";
+
+// Permission change history (Manager Capabilities "Recent changes"): one
+// row per grant / revoke that actually changed something, in the existing
+// setup_audit_log with entityType "permission" and entityId = the
+// person whose permissions changed. Best effort — a failed log write never
+// fails the change itself.
+const logPermissionChange = async (
+  targetUserId: number,
+  action: "granted" | "revoked",
+  actor: { id: number; role: string },
+  permissionIds: number[],
+  extra: Record<string, any> = {}
+) => {
+  if (!permissionIds.length) return;
+  try {
+    const perms = await Permission.findAll({ where: { id: { [Op.in]: permissionIds } }, attributes: ["id", "module", "action"] });
+    await SetupAuditLog.create({
+      entityType: "permission",
+      entityId: targetUserId,
+      action,
+      actorId: actor.id,
+      actorRole: actor.role,
+      detail: { permissions: perms.map((p: any) => ({ id: p.id, key: `${p.module}:${p.action}` })), ...extra },
+    } as any);
+  } catch (e) {
+    console.error("permission audit log failed:", e);
+  }
+};
 
 // ============================================================
 // Permission Controller
@@ -29,7 +58,7 @@ interface AuthRequest extends Request {
 
 // Returns all subordinate userIds below a given user (does NOT include the user itself).
 // Only traverses downward — never climbs up to the company root.
-const getSubordinateIdsDown = async (userId: number): Promise<number[]> => {
+export const getSubordinateIdsDown = async (userId: number): Promise<number[]> => {
   const result: number[] = [];
   const queue: number[] = [userId];
   const visited = new Set<number>([userId]);
@@ -473,6 +502,12 @@ export const assignPermissions = async (req: AuthRequest, res: Response): Promis
 
     const created = results.filter(([, wasCreated]) => wasCreated).length;
     const skipped = results.length - created;
+    await logPermissionChange(
+      Number(targetUserId),
+      "granted",
+      { id: Number(callerId), role: String(role) },
+      permissionIds.filter((_: number, i: number) => results[i]?.[1]).map(Number)
+    );
 
     // Invalidate cache for the target user
     invalidatePermissionCache(Number(targetUserId));
@@ -587,6 +622,11 @@ export const revokePermissions = async (req: AuthRequest, res: Response): Promis
       });
     }
 
+    // Which of these the person actually has (for the change history).
+    const hadRows: any[] = await UserPermission.findAll({
+      where: { userId: Number(targetUserId), permissionId: { [Op.in]: permissionIds } },
+      attributes: ["permissionId"],
+    });
     const deleted = await UserPermission.destroy({
       where: {
         userId: Number(targetUserId),
@@ -650,6 +690,14 @@ export const revokePermissions = async (req: AuthRequest, res: Response): Promis
         invalidatePermissionCache(admin.id);
       }
     }
+
+    await logPermissionChange(
+      Number(targetUserId),
+      "revoked",
+      { id: Number(callerId), role: String(role) },
+      Array.from(new Set(hadRows.map((r) => Number(r.permissionId)))),
+      { cascadeRevoked, subordinates: onlySubordinates.length }
+    );
 
     return res.status(200).json({
       success: true,

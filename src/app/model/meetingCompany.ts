@@ -1,4 +1,5 @@
 import { Sequelize, DataTypes, Model } from "sequelize";
+import { lowercaseEmail } from "./emailCase";
 // import { MeetingCompany } from "../../config/dbConnection";
 export class MeetingCompany extends Model {
   public id!: number;
@@ -44,6 +45,7 @@ export const MeetingCompanyModel = (sequelize: Sequelize) => {
       companyEmail: {
         type: DataTypes.STRING,
         field: "company_email",
+        set: lowercaseEmail("companyEmail"),
       },
 
       customerType: {

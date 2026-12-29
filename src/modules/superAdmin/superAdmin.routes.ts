@@ -21,6 +21,7 @@ router.use("/super-admin", tokenCheck);
 router.use("/super-admin", authorizeRoles("super_admin"));
 
 router.get("/super-admin/dashboard", SuperAdminController.getDashboard);
+router.get("/super-admin/attention", SuperAdminController.getAttention);
 router.get("/super-admin/users", SuperAdminController.getUsers);
 router.get("/super-admin/users/:id/tree", SuperAdminController.getUserTree);
 router.post("/super-admin/users", SuperAdminController.createUser);

@@ -13,6 +13,7 @@ import {
   AssignmentType, PROGRESS_STATUSES, PERIOD_TYPES, ProgressStatus, TargetInput,
   computeProgress, istToday, parseDay, parseTargetInput, rangesOverlap, periodRange, periodKeyOf, periodLabelOf, isoWeekKey, fyQuarterKey, fyHalfKey, fyKey,
 } from "./salesTarget.rules";
+import { fillTrend, isJustStarted, pickMainTarget, targetForDay, trendWindow } from "./salesTarget.mine.rules";
 
 // ============================================================
 // Sales Target Management — core service.
@@ -660,24 +661,33 @@ export const getTargetOrders = async (caller: Caller, id: number, query: any = {
     SELECT ${cols}, 'cancelled', ${CLOSED_DAY_SQL} FROM ${source} JOIN "quotations" q ON ${CANCELLED_IN_PERIOD_SQL}
     UNION ALL
     SELECT ${cols}, 'deducted', ${CLOSED_DAY_SQL} FROM ${source} JOIN "quotations" q ON ${DEDUCTED_ORDER_SQL}`;
+  // ?show=counted | draft (counted orders still in draft) | cancelled (incl. taken off) | all (default: all, as before).
+  const show = ["counted", "draft", "cancelled"].includes(String(query.show)) ? String(query.show) : "all";
+  const kinds =
+    show === "counted" ? `WHERE o."kind" = 'counted'`
+    : show === "draft" ? `WHERE o."kind" = 'counted' AND o."status" = 'draft'`
+    : show === "cancelled" ? `WHERE o."kind" IN ('cancelled', 'deducted')` : "";
   const [rows, sums]: [any[], any[]] = await Promise.all([
     sequelize.query(
       `SELECT o.*, ou."firstName", ou."lastName", ou."email"
          FROM (${union}) o JOIN "users" ou ON ou."id" = o."userId"
+        ${kinds}
         ORDER BY o."eventDate" DESC, o."createdAt" DESC, o."id" DESC
         LIMIT :limit OFFSET :offset`,
       { replacements: { ...replacements, limit, offset: (page - 1) * limit }, type: QueryTypes.SELECT }
     ),
-    sequelize.query(`SELECT o."kind", COUNT(*)::int AS "n", COALESCE(SUM(o."amount"), 0)::float AS "amount" FROM (${union}) o GROUP BY o."kind"`, { replacements, type: QueryTypes.SELECT }),
+    sequelize.query(`SELECT CASE WHEN o."kind" = 'counted' AND o."status" = 'draft' THEN 'draft' ELSE o."kind" END AS "kind", COUNT(*)::int AS "n", COALESCE(SUM(o."amount"), 0)::float AS "amount" FROM (${union}) o GROUP BY 1`, { replacements, type: QueryTypes.SELECT }),
   ]);
   const r2 = (n: any) => Math.round((Number(n) || 0) * 100) / 100;
   const sum = (k: string) => sums.find((x) => x.kind === k) ?? { n: 0, amount: 0 };
   const summary = {
-    counted: Number(sum("counted").n), countedAmount: r2(sum("counted").amount),
+    // counted includes drafts (they count); draft* says how much of it is still in draft orders
+    counted: Number(sum("counted").n) + Number(sum("draft").n), countedAmount: r2(Number(sum("counted").amount) + Number(sum("draft").amount)),
+    draft: Number(sum("draft").n), draftAmount: r2(sum("draft").amount),
     cancelled: Number(sum("cancelled").n), cancelledAmount: r2(sum("cancelled").amount),
     deducted: Number(sum("deducted").n), deductedAmount: r2(sum("deducted").amount),
   };
-  const total = summary.counted + summary.cancelled + summary.deducted;
+  const total = show === "counted" ? summary.counted : show === "draft" ? summary.draft : show === "cancelled" ? summary.cancelled + summary.deducted : summary.counted + summary.cancelled + summary.deducted;
   return {
     items: rows.map((r) => {
       const amount = r2(r.amount);
@@ -706,6 +716,7 @@ export const getTargetOrders = async (caller: Caller, id: number, query: any = {
     }),
     summary,
     pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+    show,
   };
 };
 
@@ -1244,7 +1255,8 @@ const personalView = async (userId: number, companyId: number, query: any = {}, 
   const [series, recent] = await Promise.all([
     salesSeries([userId], companyId, seriesFrom, today, bucket),
     sequelize.query(
-      `SELECT q."id", q."quotationNumber", q."customerName", (q."createdAt" AT TIME ZONE 'Asia/Kolkata')::date AS "orderDate", ${orderValueSql("q")}::float AS "amount"
+      `SELECT q."id", q."quotationNumber", q."customerName", q."status"::text AS "status", (q."createdAt" AT TIME ZONE 'Asia/Kolkata')::date AS "orderDate", ${orderValueSql("q")}::float AS "amount",
+              COALESCE(q."quotation"->>'leadId', q."quotation"->'quotation'->>'leadId') AS "leadId"
          FROM (SELECT :userId::int AS owner, :companyId::int AS c, :from::date AS s, :to::date AS e) t
          JOIN "quotations" q ON ${ELIGIBLE_ORDER_SQL}
         ORDER BY q."createdAt" DESC LIMIT 10`,
@@ -1257,13 +1269,47 @@ const personalView = async (userId: number, companyId: number, query: any = {}, 
     upcoming,
     history,
     performance: { group: bucket, from: seriesFrom, to: today, series },
-    recentOrders: recent.map((r) => ({ id: Number(r.id), number: r.quotationNumber, customerName: r.customerName, orderDate: asDay(r.orderDate), amount: Math.round((Number(r.amount) || 0) * 100) / 100 })),
+    recentOrders: recent.map((r) => ({ id: Number(r.id), number: r.quotationNumber, customerName: r.customerName, status: r.status, orderDate: asDay(r.orderDate), amount: Math.round((Number(r.amount) || 0) * 100) / 100, leadId: r.leadId ? Number(r.leadId) : null })),
     definition: SALES_DEFINITION,
   };
 };
 
 /** GET /sales-targets/mine — the caller's own targets (employee app "My Sales Target"; also a manager's own). */
-export const getMine = async (caller: Caller, query: any) => personalView(caller.userId, companyOf(caller), query, isManager(caller));
+export const getMine = async (caller: Caller, query: any) => {
+  const view = await personalView(caller.userId, companyOf(caller), query, isManager(caller));
+  return isEmployee(caller) ? { ...view, ...(await mineExtras(caller.userId, companyOf(caller), view)) } : view;
+};
+
+/**
+ * Employee-only additions to My Sales Target (nothing existing changes; the
+ * manager's own page and the admin employee page don't get them):
+ *  mainTargetId  the running monthly target, else the longest running one
+ *  justStartedIds running targets on their first day (shown "Just started", display only)
+ *  targetFacts   per running / upcoming target: draft share + last order day
+ *  trend         own sales per bucket with zero buckets and the main target's pace
+ *                (day = this month, week = last 12 weeks, month = last 12 months)
+ *  recentOrders  + targetId: the target the order is credited to (monthly first)
+ */
+const mineExtras = async (userId: number, companyId: number, view: Awaited<ReturnType<typeof personalView>>) => {
+  const today = istToday();
+  const { orderFactsOf } = await import("./salesTarget.orderFacts");
+  const main = pickMainTarget(view.currentTargets);
+  const ids = [...view.currentTargets, ...view.upcoming].map((t) => t.id);
+  const bucket = view.performance.group;
+  const win = trendWindow(bucket, today);
+  const [facts, points] = await Promise.all([
+    loadTargets(ids).then((raw) => orderFactsOf(raw)),
+    salesSeries([userId], companyId, win.from, win.to, bucket),
+  ]);
+  const own = [...view.currentTargets, ...view.history];
+  return {
+    mainTargetId: main?.id ?? null,
+    justStartedIds: view.currentTargets.filter((t) => isJustStarted(t, today)).map((t) => t.id),
+    targetFacts: Object.fromEntries(ids.map((id) => [id, facts.get(id) ?? null])),
+    trend: { group: bucket, from: win.from, to: win.to, today, mainTargetId: main?.id ?? null, points: fillTrend(points, win.from, win.to, bucket, today, main) },
+    recentOrders: view.recentOrders.map((o) => ({ ...o, targetId: targetForDay(own, o.orderDate)?.id ?? null })),
+  };
+};
 
 /** GET /sales-targets/employees/:userId — admin / manager view of one person (profile, targets, orders, trend). */
 export const getEmployeeTargets = async (caller: Caller, userIdRaw: unknown, query: any) => {

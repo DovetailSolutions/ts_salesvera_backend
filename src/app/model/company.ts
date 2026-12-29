@@ -1,5 +1,6 @@
 import { Sequelize, DataTypes, Model, Optional } from "sequelize";
 import { generateBusinessId } from "../../modules/shared/businessId.service";
+import { lowercaseEmail } from "./emailCase";
 interface CompanyAttributes {
   id: number;
   // Human-readable Business ID (e.g. "CMP001") — separate from `id`, which
@@ -155,7 +156,7 @@ export const CompanyModell = (sequelize: Sequelize) => {
       industry: { type: DataTypes.STRING, allowNull: true },
       companySize: { type: DataTypes.STRING, allowNull: true },
       website: { type: DataTypes.STRING, allowNull: true },
-      companyEmail: { type: DataTypes.STRING, allowNull: false },
+      companyEmail: { type: DataTypes.STRING, allowNull: false, set: lowercaseEmail("companyEmail") },
       companyPhone: { type: DataTypes.STRING, allowNull: false },
       city: { type: DataTypes.STRING, allowNull: true },
       timezone: { type: DataTypes.STRING, allowNull: true },

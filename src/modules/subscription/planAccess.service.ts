@@ -1,7 +1,7 @@
 import { AccessAuditLog, Subscription, SubscriptionAddon, SubscriptionPlan, User, sequelize } from "../../config/dbConnection";
 import { ServiceError } from "../shared/serviceError";
 import * as AccessNotify from "../accessExtension/accessNotification.service";
-import { ADDONS, AddonCode, FEATURES, TIER_LABEL, featuresFor, normalizeTier, tierIncludes } from "./planFeatures";
+import { ADDONS, AddonCode, FEATURES, TIER_LABEL, TIER_ORDER, featuresFor, normalizeTier, tierIncludes } from "./planFeatures";
 import { getCompanySubscription, invalidateEntitlements, resolveTenantUserId } from "./featureAccess.service";
 
 // ============================================================
@@ -24,6 +24,9 @@ const planView = (p: any) => {
     isTrialPlan: p.isTrialPlan,
     tier,
     tierLabel: TIER_LABEL[tier],
+    // Position in TIER_ORDER (0 = lowest), so clients can tell an upgrade
+    // from a downgrade without keeping their own copy of the order.
+    tierRank: TIER_ORDER.indexOf(tier),
     limits: { companies: p.maxCompanies, users: p.maxEmployees },
     features: featuresFor(tier, []),
   };

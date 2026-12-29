@@ -107,6 +107,8 @@ router.patch(
     AdminController.updateSubCategory
 );
 router.get("/getsubcategory/:id",tokenCheck,AdminController.getSubCategory)
+// Admin / owner only, own inventory, refused while the item is in use.
+router.delete("/deletesubcategory/:id", tokenCheck, AdminController.deleteSubCategory);
 // FIX: quotation PDF routes require quotation permissions.
 router.get("/getquotationpdflist",      tokenCheck, checkPermission("quotation", "view"),   AdminController.getQuotationPdfList)
 router.get("/downloadquotationpdf/:id", tokenCheck, checkPermission("quotation", "view"),   AdminController.downloadQuotationPdf);
@@ -131,6 +133,8 @@ router.patch("/assign-employee-shift", tokenCheck, authorizeRoles(...ADMIN_AND_M
 // backend architecture (see src/modules/README or the architecture plan).
 // FIX: quotation CRUD routes require quotation permissions.
 router.post("/addquotation",       tokenCheck, checkPermission("quotation", "create"), AdminController.addQuotation2)
+// Sale order form: who an admin / owner / manager may create the order for (salesPersonId).
+router.get("/salesorder/sales-people", tokenCheck, checkPermission("quotation", "create"), AdminController.getSalesPeopleForOrder)
 router.get("/getquotationlist",    tokenCheck, checkPermission("quotation", "view"),   AdminController.getQuotationPdfList2)
 router.post('/updatequotation/:id',tokenCheck, checkPermission("quotation", "update"), AdminController.updateQuotation)
 //>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
@@ -182,6 +186,8 @@ router.get('/getmeetingdetails/:id',tokenCheck,AdminController.getMeetingDetails
 router.get("/dashboard-summary", tokenCheck, authorizeRoles(...ADMIN_AND_MANAGER), AdminController.getDashboardSummary);
 router.get("/top-performers", tokenCheck, authorizeRoles(...ADMIN_AND_MANAGER), AdminController.getTopPerformers);
 router.get("/monthly-revenue", tokenCheck, authorizeRoles(...ADMIN_AND_MANAGER), AdminController.getMonthlyRevenue);
+// Admin dashboard money cards (admin role only).
+router.get("/admin-sales-summary", tokenCheck, authorizeRoles("admin"), AdminController.getAdminSalesSummary);
 router.get("/client-type-breakdown", tokenCheck, authorizeRoles(...ADMIN_AND_MANAGER), AdminController.getClientTypeBreakdown);
 
 // ── Notifications (admin-surface) ───────────────────────────────────────
