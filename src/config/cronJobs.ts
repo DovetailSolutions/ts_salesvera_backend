@@ -1,7 +1,7 @@
 import cron from "node-cron";
 import { Op } from "sequelize";
 import { Attendance, User, Shift, Company } from "./dbConnection";
-import { applyDayClassification } from "../modules/attendance/attendance.service";
+import { applyDayClassification, finalizeTravelForAttendanceRow } from "../modules/attendance/attendance.service";
 import { resolvePolicy, shiftWindowOn } from "../modules/attendancePolicy/attendancePolicy.service";
 import { getISTDateString } from "../modules/shared/dateUtils";
 
@@ -110,6 +110,10 @@ export const runAutoPunchOut = async (opts: { onlyBeforeToday?: boolean; source?
             continue;
           }
           await applyDayClassification({ employeeId: record.employee_id, date: dateStr, shift, company, missedPunchOut: true });
+          // FIX: this closed session has no punch-out, so its travel was never
+          // worked out and Recalculate skipped it. It is a closed day now —
+          // same rules as any missed punch-out (held for approval).
+          await finalizeTravelForAttendanceRow(Number(record.id), company?.id ?? null);
           markedAbsent++;
           continue;
         }
@@ -142,6 +146,12 @@ export const runAutoPunchOut = async (opts: { onlyBeforeToday?: boolean; source?
           continue;
         }
         await applyDayClassification({ employeeId: record.employee_id, date: dateStr, shift, company });
+        // FIX: the system punch-out never closed out the day's travel, so a
+        // forgotten punch-out left the day with no distance at all — even
+        // when its meeting legs were already measured. It is now saved as
+        // "partial" (no punch-out location, last leg missing) with the
+        // allowance held for admin approval, or "no_meetings".
+        await finalizeTravelForAttendanceRow(Number(record.id), company?.id ?? null);
         closed++;
       } catch (recordError) {
         console.error(`[CRON] ❌ Failed to auto punch-out attendance ${record.id}:`, recordError);

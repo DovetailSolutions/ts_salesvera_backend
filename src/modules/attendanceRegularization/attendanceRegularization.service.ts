@@ -10,7 +10,7 @@ import { hasCompanyAccess } from "../shared/companyAccess";
 import { getISTDateString, parseISTTime } from "../shared/dateUtils";
 import { ATTENDANCE_REGULARIZATION_DAYS } from "../../config/env";
 import * as Repo from "./attendanceRegularization.repository";
-import { reclassifyRegularizedDay } from "../attendance/attendance.service";
+import { reclassifyRegularizedDay, finalizeTravelForAttendanceRow } from "../attendance/attendance.service";
 
 // ============================================================
 // Attendance Regularization — Sale Person-initiated correction requests for
@@ -512,6 +512,12 @@ export const approveRequest = async (
       await reclassifyRegularizedDay(Number(preCheck.userId), String(preCheck.attendanceDate).slice(0, 10), callerCompanyId);
     } catch (err) {
       console.error(`[Regularization] Could not reclassify ${preCheck.attendanceDate} for user ${preCheck.userId}:`, err);
+    }
+    // A corrected (now closed) day gets its travel closed out too, the same
+    // way a normal punch-out does — including a "no meetings" day saved at
+    // the old punch-out. Never throws; a paid or decided day is left as it is.
+    if (result.nextPunchOut) {
+      await finalizeTravelForAttendanceRow(Number(result.attendance.id), callerCompanyId, { afterCorrection: true, actorId: callerId });
     }
   }
 

@@ -30,6 +30,8 @@ export interface SubCategoryAttributes {
   // Migration 0047: stock quantity is owned by Tally (set by the stock-items
   // sync); sale orders don't deduct it and it isn't editable by hand.
   stockFromTally?: boolean;
+  itemType?: "product" | "service" | null;
+  images?: any[];
 }
 
 export interface SubCategoryCreationAttributes
@@ -60,6 +62,10 @@ export class SubCategory
   public allowOutOfStock?: boolean;
   public stockDeductOn?: "sale_order" | "proforma_invoice";
   public stockFromTally?: boolean;
+  // Migration 0078: product / service (NULL = not chosen: tracked → product)
+  // and item photos (DO Spaces), see modules/inventory/inventory.images.service.ts.
+  public itemType?: "product" | "service" | null;
+  public images?: any[];
   static initModel(sequelize: Sequelize) {
     SubCategory.init(
       {
@@ -162,6 +168,15 @@ export class SubCategory
           type: DataTypes.BOOLEAN,
           allowNull: false,
           defaultValue: false,
+        },
+        itemType: {
+          type: DataTypes.STRING(10),
+          allowNull: true,
+        },
+        images: {
+          type: DataTypes.JSONB,
+          allowNull: false,
+          defaultValue: [],
         },
         status: {
           type: DataTypes.ENUM("draft", "sent", "accepted", "imported", "rejected"),

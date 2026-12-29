@@ -5,6 +5,7 @@ import { hasCompanyAccess } from "../shared/companyAccess";
 import { getISTDateString } from "../shared/dateUtils";
 import { getCompanyScopedChildUserIdsFast } from "../shared/userHierarchy";
 import * as CompanyRepo from "./company.repository";
+import { User } from "../../config/dbConnection";
 import * as SetupTracking from "../setupTracking/setupTracking.service";
 import * as SubscriptionLimit from "../subscription/subscriptionLimit.service";
 
@@ -425,12 +426,23 @@ export const getCompanyAdmins = async (companyIdParam: string, userId: number) =
   return CompanyRepo.findCompanyAdmins(Number(companyIdParam));
 };
 
-export const deleteCompany = async (id: string, userId: number, role?: string) => {
+const sameCompanyName = (a: unknown, b: unknown) =>
+  String(a ?? "").trim().replace(/\s+/g, " ").toLowerCase() === String(b ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+
+export const deleteCompany = async (id: string, userId: number, role?: string, confirmName?: unknown) => {
   if (!id) throw new ServiceError("Company id is required");
   if (isNaN(Number(id))) throw new ServiceError("Company id must be a number");
 
   const company = await CompanyRepo.findCompanyOwnedBy(id, userId);
   if (!company) throw new ServiceError("Company not found");
+
+  // Typed confirmation (Companies page): the exact company name must be sent.
+  // Required for super_admin, whose only route to this is that page; checked
+  // for anyone else who sends it.
+  const mustConfirm = role === "super_admin";
+  if ((mustConfirm || confirmName !== undefined) && !sameCompanyName(confirmName, (company as any).companyName)) {
+    throw new ServiceError("Type the company's exact name to confirm deleting it.", 400, { code: "CONFIRM_NAME_MISMATCH" });
+  }
 
   // FIX: this used to destroy the company unconditionally. Block instead,
   // with a clear message, until the company is actually empty — see
@@ -663,10 +675,21 @@ export const getVehicleAllowanceRateInfo = async (
     CompanyRepo.findVehicleAllowanceRateHistory(callerCompanyId),
   ]);
 
+  // Who set each rate, so the history shows "changed by" (names only).
+  const creatorIds: number[] = [...new Set<number>(historyRows.map((r: any) => Number(r.createdBy)).filter((id: number) => Number.isFinite(id) && id > 0))];
+  const creators: any[] = creatorIds.length
+    ? await User.findAll({ where: { id: creatorIds }, attributes: ["id", "firstName", "lastName", "email"] })
+    : [];
+  const nameById = new Map(creators.map((u) => [Number(u.id), [u.firstName, u.lastName].filter(Boolean).join(" ") || u.email]));
+  const withCreator = (row: any) => {
+    const pub = toPublicRate(row);
+    return { ...pub, createdByName: pub.createdBy != null ? nameById.get(Number(pub.createdBy)) ?? null : null };
+  };
+
   return {
     currentRate: currentRow ? toPublicRate(currentRow) : null,
     scheduledRate: scheduledRow ? toPublicRate(scheduledRow) : null,
-    history: historyRows.map(toPublicRate),
+    history: historyRows.map(withCreator),
   };
 };
 

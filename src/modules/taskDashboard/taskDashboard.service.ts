@@ -3,7 +3,6 @@ import { Task, User } from "../../config/dbConnection";
 import { ServiceError } from "../shared/serviceError";
 import { getISTDateString } from "../shared/dateUtils";
 import {
-  getCompanyScopedChildUserIds,
   getCompanyScopedChildUserIdsFast,
   getCompanyScopedOrgWideUserIds,
   dropFellowAdmins,
@@ -81,7 +80,9 @@ const isCompanyWide = (role: string) => role === "admin" || role === "user" || r
 // The users whose tasks the caller may see on the team view (caller excluded).
 const teamMemberIds = async (actor: Actor): Promise<number[]> => {
   if (actor.role === "employee") throw new ServiceError("Only managers and admins can view team task performance", 403);
-  if (actor.role === "manager") return getCompanyScopedChildUserIds(actor.userId, actor.companyId);
+  // PERF: the Fast variant walks the identical team (same rules, one query
+  // per hierarchy level instead of one per user) — ~3.5 s → well under 1 s.
+  if (actor.role === "manager") return getCompanyScopedChildUserIdsFast(actor.userId, actor.companyId);
   if (isCompanyWide(actor.role)) {
     // An admin doesn't see other admins (dropFellowAdmins is a no-op for owner/super_admin).
     return dropFellowAdmins(
@@ -292,4 +293,24 @@ export const getTeamDashboard = async (actor: Actor, query: any) => {
     members,
     trend: trendOf(facts, range),
   };
+};
+
+// ── headline for the Manager Dashboard ──────────────────────
+// The same team, task set and definitions as getTeamDashboard's `totals`
+// (see the Definitions block at the top), without the per-member and trend
+// work — so the manager's home screen and the Tasks dashboard can never show
+// different numbers. Default window: the last 30 days (IST), like the
+// Tasks dashboard's default.
+export const getTeamTaskHeadline = async (actor: Actor, days = 30) => {
+  const range = parseRange({ days });
+  const today = getISTDateString();
+  const ids = await teamMemberIds(actor);
+  const users = await userMap(ids);
+  const memberIds = ids.filter((id) => {
+    const u = users.get(id);
+    return u && (u.role === "manager" || u.role === "employee") && u.status !== "inactive";
+  });
+  const tasks = await loadTasks(memberIds, actor, range);
+  const stats = statsOf(tasks.map((t: any) => describe(t, today)), range);
+  return { ...stats, range: { from: range.from, to: range.to, days: range.days } };
 };

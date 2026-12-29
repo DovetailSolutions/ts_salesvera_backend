@@ -1,6 +1,6 @@
 import { Request, Response } from "express";
 import { JwtPayload } from "jsonwebtoken";
-import { createSuccess, badRequest, forbidden, notFound } from "../../app/middlewear/errorMessage";
+import { createSuccess, badRequest, forbidden, notFound, conflict } from "../../app/middlewear/errorMessage";
 import { ServiceError } from "../shared/serviceError";
 import * as AccessExtensionService from "./accessExtension.service";
 
@@ -16,6 +16,7 @@ const handleServiceError = (res: Response, error: unknown) => {
   if (error instanceof ServiceError) {
     if (error.status === 403) return forbidden(res, error.message);
     if (error.status === 404) return notFound(res, error.message);
+    if (error.status === 409) return conflict(res, error.message);
     return badRequest(res, error.message, error.meta);
   }
   const errorMessage = error instanceof Error ? error.message : "Something went wrong";
@@ -38,6 +39,16 @@ export const getMyAccessStatus = async (req: Request, res: Response): Promise<vo
     const userData = req.userData as JwtPayload;
     const status = await AccessExtensionService.getMyAccessStatus(Number(userData?.userId), (userData as any)?.role);
     createSuccess(res, "Access status fetched", status);
+  } catch (error) {
+    handleServiceError(res, error);
+  }
+};
+
+export const getAccessNotice = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userData = req.userData as JwtPayload;
+    const notice = await AccessExtensionService.getAccessNotice(Number(userData?.userId), (userData as any)?.role);
+    createSuccess(res, "Access notice fetched", notice);
   } catch (error) {
     handleServiceError(res, error);
   }
@@ -76,14 +87,32 @@ export const listMyExtensionRequests = async (req: Request, res: Response): Prom
   }
 };
 
+// POST /admin/access-extension-requests/:id/cancel — withdraw one of the
+// caller's own tenant's pending requests (owner or admin). Tenant and
+// status are checked in the service; the id is the only client input.
+export const cancelExtensionRequest = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userData = req.userData as JwtPayload;
+    const request = await AccessExtensionService.cancelExtensionRequest(
+      Number(userData?.userId),
+      (userData as any)?.role,
+      Number(req.params.id)
+    );
+    createSuccess(res, "Request withdrawn", request);
+  } catch (error) {
+    handleServiceError(res, error);
+  }
+};
+
 // GET /super-admin/access-extension-requests — every tenant's requests.
 export const listAllExtensionRequests = async (req: Request, res: Response): Promise<void> => {
   try {
     const { page, limit, offset } = getPagination(req);
     const status = req.query.status ? String(req.query.status) : undefined;
     const requestType = req.query.requestType ? String(req.query.requestType) : undefined;
+    const ownerUserId = Number(req.query.ownerUserId) || undefined;
     const result = await AccessExtensionService.listAllExtensionRequests(
-      { status, requestType },
+      { status, requestType, ownerUserId },
       page,
       limit,
       offset

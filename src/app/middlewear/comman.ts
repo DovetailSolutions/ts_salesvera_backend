@@ -660,7 +660,9 @@ export const getCategory = async (
     include.push({
       model: SubCategory,
       as: "subCategories",
-      attributes: ["id"],
+      // + price and stock so the Inventory table can show a price range and an
+      // out-of-stock count per category (additive, same query).
+      attributes: ["id", "amount", "trackStock", "stockQuantity", "itemType"],
       required: false,
     });
 

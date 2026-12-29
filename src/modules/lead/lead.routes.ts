@@ -17,6 +17,8 @@ import * as LeadService from "./lead.service";
 //   GET    /leads/mine                       my own leads
 //   GET    /leads                            admin: all · manager: team · employee: own
 //   GET    /leads/dashboard                  ?from&to&owner&source[&scope=mine]
+//   GET    /leads/dashboard/export           dashboard as Excel (admin / manager), dashboard filters
+//   GET    /leads/options/dashboard-owners   everyone in my scope who owns a lead (dashboard filter)
 //   GET    /leads/export                     Excel (admin / manager), list filters
 //   POST   /leads                            create
 //   GET    /leads/:id                        details + products + history
@@ -102,6 +104,7 @@ router.patch("/employees/:id/modules", tokenCheck, handle(async (req, res) => {
 // ── Lookups ──────────────────────────────────────────────────────────────
 router.get("/leads/options/owners", ...gate("view"), handle(async (req, res) => send(res, 200, "Eligible owners", await LeadService.getEligibleOwners(callerOf(req)))));
 router.get("/leads/options/customers", ...gate("view"), handle(async (req, res) => send(res, 200, "Customers", await LeadService.searchCustomers(callerOf(req), req.query))));
+router.get("/leads/options/dashboard-owners", ...gate("view"), handle(async (req, res) => send(res, 200, "Dashboard owners", await LeadService.getDashboardOwners(callerOf(req)))));
 router.get("/leads/options/products", ...gate("view"), handle(async (req, res) => send(res, 200, "Products", await LeadService.searchProducts(callerOf(req), req.query))));
 
 // ── Lists, dashboard, export ─────────────────────────────────────────────
@@ -109,6 +112,14 @@ router.get("/leads/mine", ...gate("view"), handle(async (req, res) => send(res, 
 
 router.get("/leads/dashboard", ...gate("view"), handle(async (req, res) =>
   send(res, 200, "Lead dashboard", await LeadService.getDashboard(callerOf(req), req.query, String(req.query.scope ?? "") === "mine"))));
+
+router.get("/leads/dashboard/export", ...gate("export"), handle(async (req, res) => {
+  const { buffer, fileName } = await LeadService.exportDashboard(callerOf(req), req.query);
+  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+  res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
+  res.status(200).send(buffer);
+}));
 
 router.get("/leads/export", ...gate("export"), handle(async (req, res) => {
   const { buffer, fileName } = await LeadService.exportLeads(callerOf(req), req.query);

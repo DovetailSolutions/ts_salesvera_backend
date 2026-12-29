@@ -20,6 +20,15 @@ export const getDashboard = async (req: Request, res: Response): Promise<void> =
   }
 };
 
+export const getAttention = async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const data = await SuperAdminService.getAttention();
+    res.status(200).json({ success: true, message: "Needs attention fetched", data });
+  } catch (error) {
+    handleServiceError(res, error);
+  }
+};
+
 export const getUsers = async (req: Request, res: Response): Promise<void> => {
   try {
     const result = await SuperAdminService.getUsersList(req.query as any);
@@ -76,7 +85,8 @@ export const listSubscriptions = async (req: Request, res: Response): Promise<vo
     const limit = Math.min(Number(req.query.limit) || 20, 100);
     const offset = (page - 1) * limit;
     const search = req.query.search ? String(req.query.search) : undefined;
-    const result = await SuperAdminService.listTenantSubscriptions({ page, limit, offset, search });
+    const userId = Number(req.query.userId) || undefined;
+    const result = await SuperAdminService.listTenantSubscriptions({ page, limit, offset, search, userId });
     res.status(200).json({ success: true, message: "Subscriptions fetched", data: result });
   } catch (error) {
     handleServiceError(res, error);

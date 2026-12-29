@@ -258,7 +258,7 @@ export const deleteCompany = async (req: Request, res: Response): Promise<void> 
       badRequest(res, "Unauthorized request");
       return;
     }
-    await CompanyService.deleteCompany(req.params.id, Number(userData.userId), userData.role as string | undefined);
+    await CompanyService.deleteCompany(req.params.id, Number(userData.userId), userData.role as string | undefined, req.body?.confirmName);
     createSuccess(res, "Company deleted successfully", null);
   } catch (error) {
     handleServiceError(res, error);

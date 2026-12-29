@@ -1,4 +1,5 @@
 import { ServiceError } from "../shared/serviceError";
+import { parseStuckDays } from "./lead.insights.rules";
 import { LEAD_SOURCES, LEAD_STATUSES, LeadSource, LeadStatus, MANUAL_STATUSES } from "./lead.constants";
 
 // ============================================================
@@ -171,7 +172,12 @@ export interface ListFilters {
   from: string | null;
   to: string | null;
   search: string | null;
-  followUp: "today" | "overdue" | "upcoming" | null;
+  followUp: "today" | "overdue" | "upcoming" | "none" | null;
+  // Lead Dashboard drill-downs (optional; off when absent):
+  //   order  won leads whose sale order is live (not cancelled/deleted/rejected, not draft) / draft / cancelled-deleted-rejected / missing
+  //   stuck  open leads with no activity (latest lead_history, else created) for N+ days
+  order?: "active" | "draft" | "cancelled" | "none" | null;
+  stuck?: number | null;
   page: number;
   limit: number;
 }
@@ -201,13 +207,22 @@ export const parseListFilters = (query: any = {}): ListFilters => {
   const search = String(query.search ?? "").trim().slice(0, 100) || null;
 
   const followUpRaw = String(query.followUp ?? "").trim().toLowerCase();
-  const followUp = (["today", "overdue", "upcoming"].includes(followUpRaw) ? followUpRaw : null) as ListFilters["followUp"];
-  if (followUpRaw && !followUp) throw new ServiceError("followUp must be today, overdue or upcoming", 400, { field: "followUp" });
+  // "none" = open leads with no follow-up date set.
+  const followUp = (["today", "overdue", "upcoming", "none"].includes(followUpRaw) ? followUpRaw : null) as ListFilters["followUp"];
+  if (followUpRaw && !followUp) throw new ServiceError("followUp must be today, overdue, upcoming or none", 400, { field: "followUp" });
+
+  const orderRaw = String(query.order ?? "").trim().toLowerCase();
+  const order = (["active", "draft", "cancelled", "none"].includes(orderRaw) ? orderRaw : null) as ListFilters["order"];
+  if (orderRaw && !order) throw new ServiceError("order must be active, draft, cancelled or none", 400, { field: "order" });
+
+  const stuckParsed = parseStuckDays(query.stuck);
+  if (stuckParsed === "invalid") throw new ServiceError("stuck must be a whole number of days (1–365)", 400, { field: "stuck" });
+  const stuck = stuckParsed;
 
   const page = Math.max(1, Math.floor(Number(query.page)) || 1);
   const limit = Math.min(MAX_PAGE_SIZE, Math.max(1, Math.floor(Number(query.limit)) || DEFAULT_PAGE_SIZE));
 
-  return { statuses, ownerId, source, from, to, search, followUp, page, limit };
+  return { statuses, ownerId, source, from, to, search, followUp, order, stuck, page, limit };
 };
 
 // Fields a lead edit (PATCH) may change. Customer details are edited on the

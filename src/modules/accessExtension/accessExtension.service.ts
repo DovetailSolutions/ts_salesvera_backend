@@ -43,6 +43,22 @@ const MAX_REQUEST_DAYS = 365;
 // Sanity ceiling on a single ask, so a typo ("5000" for "50") cannot land a
 // pending request that a Super Admin might approve with one click.
 const MAX_EMPLOYEE_LIMIT = 100000;
+// Long enough for a real explanation, short enough to read in a review queue.
+const MAX_REASON_LENGTH = 500;
+
+// Sent with the access status so the tenant's forms enforce the same limits
+// as this file without repeating the numbers.
+const REQUEST_LIMITS = {
+  maxDurationDays: MAX_REQUEST_DAYS,
+  maxEmployeeLimit: MAX_EMPLOYEE_LIMIT,
+  maxReasonLength: MAX_REASON_LENGTH,
+};
+
+const personName = (u: any): string | null => {
+  if (!u) return null;
+  const name = [u.firstName, u.lastName].filter(Boolean).join(" ").trim();
+  return name || null;
+};
 
 const remainingDaysFor = (endDate: Date | string) =>
   Math.ceil((new Date(endDate).getTime() - Date.now()) / (24 * 60 * 60 * 1000));
@@ -75,6 +91,22 @@ const resolveViewableTenant = async (callerId: number, callerRole: string | unde
   return tenantUserId;
 };
 
+// GET /admin/access-notice — for managers and employees: only whether their
+// organisation's access ends within the warning window, and when. No plan,
+// usage or request details (those stay owner/admin only).
+export const getAccessNotice = async (callerId: number, callerRole: string | undefined) => {
+  const none = { show: false, endDate: null, daysLeft: null };
+  if (!callerRole || callerRole === "super_admin") return none;
+  const tenantUserId = await getOwningTenantUserId(callerId, callerRole);
+  if (!tenantUserId) return none;
+  const subscription: any = await getActiveSubscriptionForUser(tenantUserId);
+  if (!subscription || !subscription.endDate) return none;
+  if (!["TRIALING", "ACTIVE", "PAST_DUE"].includes(subscription.status)) return none;
+  const daysLeft = Math.ceil((new Date(subscription.endDate).getTime() - Date.now()) / 86400000);
+  if (daysLeft < 0 || daysLeft > EXPIRING_SOON_THRESHOLD_DAYS) return none;
+  return { show: true, endDate: subscription.endDate, daysLeft };
+};
+
 // GET /admin/access-status — the caller's OWN tenant's access, usage and
 // outstanding requests. Identical payload for the owner and for an admin
 // apart from `isOwner`, because both are looking at the same subscription.
@@ -90,6 +122,7 @@ export const getMyAccessStatus = async (callerId: number, callerRole: string | u
     return {
       isOwner,
       canRequest: false,
+      requestLimits: REQUEST_LIMITS,
       subscription: null,
       usage: null,
       access: null,
@@ -122,6 +155,9 @@ export const getMyAccessStatus = async (callerId: number, callerRole: string | u
           requestedPlanId: row.requestedPlanId,
           reason: row.reason,
           createdAt: row.createdAt,
+          // Who in this tenant asked (owner or one of its admins).
+          requestedByName: personName(row.requestedBy),
+          requestedByRole: row.requestedBy?.role ?? null,
         }
       : null;
   };
@@ -130,6 +166,7 @@ export const getMyAccessStatus = async (callerId: number, callerRole: string | u
     isOwner,
     // Both the owner and an admin may ASK; only Super Admin may grant.
     canRequest: true,
+    requestLimits: REQUEST_LIMITS,
     subscription: {
       id: subscription.id,
       plan: plan ? { id: plan.get("id"), name: plan.get("name"), planCode: plan.get("planCode") } : null,
@@ -188,6 +225,9 @@ export const submitExtensionRequest = async (
   if (!reason || !String(reason).trim()) {
     throw new ServiceError("A reason is required");
   }
+  if (String(reason).trim().length > MAX_REASON_LENGTH) {
+    throw new ServiceError(`The reason can be at most ${MAX_REASON_LENGTH} characters`, 400, { code: "REASON_TOO_LONG" });
+  }
 
   const subscription = await getActiveSubscriptionForUser(tenantUserId);
   if (!subscription) {
@@ -235,6 +275,22 @@ export const submitExtensionRequest = async (
     row.requestedPlanId = requestedPlanId;
     const currentPlan: any = await SubscriptionRepo.findPlanById(subscription.planId);
     planNames = { from: currentPlan?.name ?? "—", to: plan.name };
+    // A plan can only be asked for if the organisation already fits its
+    // user and company limits — usually a downgrade with too many users.
+    // Checked against live usage; if usage can't be read, refuse rather
+    // than let an over-limit request through.
+    const usage = await getUsageSummary(tenantUserId).catch(() => null);
+    if (!usage) {
+      throw new ServiceError("Couldn't check your current usage. Please try again.", 400, { code: "USAGE_UNAVAILABLE" });
+    }
+    const overLimit = planLimitNotes(plan, usage);
+    if (overLimit.length) {
+      throw new ServiceError(
+        `You can't request ${plan.name} yet: ${overLimit.join("; ")}. Remove users or companies first, or choose a plan that fits.`,
+        400,
+        { code: "PLAN_LIMIT_BELOW_USAGE", overLimit }
+      );
+    }
   } else {
     const currentLimit = subscription.maxEmployees;
     if (currentLimit === null || currentLimit === undefined) {
@@ -297,7 +353,8 @@ export const submitExtensionRequest = async (
       : { endDate: subscription.endDate },
     newValue:
       requestType === "employee_limit" ? { maxEmployees: row.requestedEmployeeLimit }
-      : requestType === "plan_change" ? { planId: row.requestedPlanId, planName: planNames?.to }
+      : requestType === "plan_change"
+      ? { planId: row.requestedPlanId, planName: planNames?.to }
       : { requestedDurationDays: row.requestedDurationDays },
     reason: row.reason,
   }).catch((e) => console.error("[access-audit] failed to log request submission:", e));
@@ -327,6 +384,74 @@ const alreadyPendingMessage = (requestType: RequestType) =>
     ? "Your organisation already has a pending plan change request"
     : "Your organisation already has a pending extension request";
 
+// "Lite includes 50 users; the organisation has 64" — one line per limit
+// of the requested plan that current usage is above. Any line blocks a
+// plan-change request (see submitExtensionRequest).
+const planLimitNotes = (plan: any, usage: any): string[] => {
+  if (!plan || !usage) return [];
+  const notes: string[] = [];
+  const users = usage.users?.used ?? 0;
+  const companies = usage.companies?.used ?? 0;
+  if (plan.maxEmployees != null && users > Number(plan.maxEmployees)) {
+    notes.push(`${plan.name} includes ${plan.maxEmployees} users; the organisation has ${users}`);
+  }
+  if (plan.maxCompanies != null && companies > Number(plan.maxCompanies)) {
+    notes.push(`${plan.name} includes ${plan.maxCompanies} companies; the organisation has ${companies}`);
+  }
+  return notes;
+};
+
+// ============================================================
+// Withdraw a pending request (owner or admin of the same tenant)
+// ============================================================
+// Only the caller's OWN tenant's request, only while it is still pending.
+// Another tenant's id answers 404 exactly like a missing one, so ids can't
+// be probed. Locked FOR UPDATE so a withdraw racing a Super Admin review
+// can't leave the request both approved and cancelled.
+export const cancelExtensionRequest = async (
+  callerId: number,
+  callerRole: string | undefined,
+  requestId: number
+) => {
+  const tenantUserId = await resolveViewableTenant(callerId, callerRole);
+  if (!Number.isInteger(requestId) || requestId <= 0) {
+    throw new ServiceError("Request not found", 404);
+  }
+
+  const request: any = await sequelize.transaction(async (t) => {
+    const row: any = await ExtRepo.findRequestByIdForUpdate(requestId, t);
+    if (!row || Number(row.ownerUserId) !== Number(tenantUserId)) {
+      throw new ServiceError("Request not found", 404);
+    }
+    if (row.status !== "pending") {
+      throw new ServiceError(`This request has already been ${row.status}`, 409, { code: "NOT_PENDING" });
+    }
+    await row.update({ status: "cancelled" }, { transaction: t });
+    await ExtRepo.writeAuditLog({
+      entityType: "extension_request",
+      entityId: row.id,
+      action: "cancelled",
+      actorId: callerId,
+      actorRole: callerRole ?? null,
+      previousValue: { status: "pending" },
+      newValue: { status: "cancelled", requestType: row.requestType },
+      reason: null,
+    });
+    return row;
+  });
+
+  // The Super Admin queue lists pending rows, so the request has already
+  // left it; this tells reviewers the earlier "new request" alert is void.
+  await AccessNotify.notifySuperAdminsOfCancellation({
+    requesterName: await describeRequester(callerId),
+    requestId: request.id,
+    requestType: String(request.requestType),
+    actorId: callerId,
+  }).catch(() => undefined);
+
+  return request;
+};
+
 // Name/email for the Super Admin's queue notification. Only ever the
 // CALLER's own record, so this exposes nothing cross-tenant.
 const describeRequester = async (callerId: number): Promise<string> => {
@@ -346,14 +471,34 @@ export const listMyExtensionRequests = async (
 ) => {
   const tenantUserId = await resolveViewableTenant(callerId, callerRole);
   const { rows, count } = await ExtRepo.findRequestsForOwnerPaginated(tenantUserId, limit, offset);
+
+  // Who withdrew a cancelled request, and when — kept in the audit log
+  // (no extra columns), read here only for this page's cancelled rows.
+  const cancelledIds = (rows as any[]).filter((r) => r.status === "cancelled").map((r) => Number(r.id));
+  const withdrawals = new Map<number, { at: Date; byName: string | null; byRole: string | null }>();
+  if (cancelledIds.length) {
+    const logs: any[] = await ExtRepo.findCancellationLogs(cancelledIds);
+    for (const l of logs) {
+      if (!withdrawals.has(Number(l.entityId))) {
+        withdrawals.set(Number(l.entityId), { at: l.createdAt, byName: personName(l.actor), byRole: l.actorRole ?? null });
+      }
+    }
+  }
+
   return {
-    data: rows,
+    data: (rows as any[]).map((r) => {
+      const w = withdrawals.get(Number(r.id));
+      return {
+        ...r.toJSON(),
+        ...(w ? { withdrawnAt: w.at, withdrawnByName: w.byName, withdrawnByRole: w.byRole } : {}),
+      };
+    }),
     pagination: { totalRecords: count, totalPages: Math.ceil(count / limit) || 1, currentPage: page, limit },
   };
 };
 
 export const listAllExtensionRequests = async (
-  filters: { status?: string; requestType?: string },
+  filters: { status?: string; requestType?: string; ownerUserId?: number },
   page: number,
   limit: number,
   offset: number

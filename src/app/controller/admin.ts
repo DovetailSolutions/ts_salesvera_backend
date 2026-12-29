@@ -22,7 +22,11 @@ import {
   getSuccess,
   badRequest,
   forbidden,
+  notFound,
+  conflict,
 } from "../middlewear/errorMessage";
+import * as CatalogService from "../../modules/inventory/inventory.catalog.service";
+import { removeImageFiles } from "../../modules/inventory/inventory.images.service";
 import {
   User,
   Category,
@@ -61,11 +65,14 @@ import { userHasPermission } from "../../config/checkPermission";
 import { getCompanyScopedChildUserIds, getCompanyScopedChildUserIdsFast, collectUserCompanyIds } from "../../modules/shared/userHierarchy";
 import { resolveDefaultBranchAndShift, hasCompanyAccess } from "../../modules/shared/companyAccess";
 import { getISTDateString, parseISTTime } from "../../modules/shared/dateUtils";
+import { getTeamTaskHeadline } from "../../modules/taskDashboard/taskDashboard.service";
+import { getISTWeekRange } from "../../modules/meeting/meeting.service";
 import { notifyMeetingScheduled } from "../../modules/meeting/meetingNotification";
 import { canAccessOwnedRecord } from "../../modules/shared/recordAccess";
 import { allocateProformaInvoiceNumber } from "../../modules/shared/proformaInvoiceNumber";
 import * as SubscriptionLimit from "../../modules/subscription/subscriptionLimit.service";
 import { ServiceError } from "../../modules/shared/serviceError";
+import { listSalesPeople, resolveSalesPerson } from "../../modules/salesOrder/salesPerson.service";
 import { ATTENDANCE_ACCESS_VALUES, RESTRICTABLE_ROLES } from "../../modules/shared/attendanceAccess";
 import { parseJoiningDate, saveJoiningDate } from "../../modules/employeeProfile/joiningDate";
 import * as EmployeeProfileService from "../../modules/employeeProfile/employeeProfile.service";
@@ -333,6 +340,32 @@ export const GetAllUser = async (
   }
 };
 
+// Inventory catalogue writes (categories / items): role + tenant checks live
+// in modules/inventory/inventory.catalog.service.ts. Its 403 / 404 / 409
+// errors keep their status here; returns false for anything else.
+const catalogActor = (req: Request) => {
+  const userData = req.userData as JwtPayload;
+  return { userId: Number(userData?.userId), role: String(userData?.role) };
+};
+// Item type (migration 0078): 'product' | 'service', or undefined when the
+// request doesn't send one. A service never tracks stock.
+const parseItemType = (raw: unknown): "product" | "service" | undefined => {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  const v = String(raw).toLowerCase();
+  if (v !== "product" && v !== "service") throw new ServiceError("itemType must be 'product' or 'service'");
+  return v;
+};
+const SERVICE_NO_STOCK = "A service has no stock — choose Product to track stock, or switch Track stock off.";
+
+const replyCatalogError = (res: Response, error: unknown): boolean => {
+  if (!(error instanceof ServiceError)) return false;
+  if (error.status === 403) forbidden(res, error.message);
+  else if (error.status === 404) notFound(res, error.message);
+  else if (error.status === 409) conflict(res, error.message, error.meta ?? {});
+  else badRequest(res, error.message, error.meta ?? {});
+  return true;
+};
+
 export const AddCategory = async (
   req: Request,
   res: Response
@@ -340,6 +373,9 @@ export const AddCategory = async (
   try {
     const userData = req.userData as JwtPayload;
     const loggedInId = userData?.userId;
+    // Managers / employees can't add categories (they used to create one
+    // under their own id, outside the company's inventory).
+    await CatalogService.requireCatalogEditor(catalogActor(req));
     const { category_name,status } = req.body || {};
     if (!category_name) {
       badRequest(res, "category name is missing");
@@ -352,7 +388,7 @@ export const AddCategory = async (
       loggedInId
     );
     if (isCategoryExist) {
-      badRequest(res, "Category already exists");
+      badRequest(res, "A category with this name already exists");
       return;
     }
     const item = await Category.create({
@@ -362,6 +398,7 @@ export const AddCategory = async (
     });
     createSuccess(res, "category create successfully",item);
   } catch (error) {
+    if (replyCatalogError(res, error)) return;
     const errorMessage =
       error instanceof Error ? error.message : "Something went wrong";
     badRequest(res, errorMessage);
@@ -525,6 +562,8 @@ export const UpdateCategory = async (
       badRequest(res, "Category ID is missing");
       return;
     }
+    // Admin / owner of this inventory only; another company's id → 404.
+    const { ownerId } = await CatalogService.assertOwnCategory(catalogActor(req), id);
 
     if (!category_name && !status) {
       badRequest(res, "Nothing to update");
@@ -541,13 +580,13 @@ export const UpdateCategory = async (
               Sequelize.fn("REPLACE", Sequelize.fn("LOWER", Sequelize.col("category_name")), " ", ""),
               normalizedName
             ),
-            { adminId: loggedInId },
+            { adminId: ownerId ?? loggedInId },
             { id: { [Op.ne]: id } },
           ],
         },
       });
       if (isCategoryExist) {
-        badRequest(res, "Category already exists");
+        badRequest(res, "A category with this name already exists");
         return;
       }
     }
@@ -568,6 +607,7 @@ export const UpdateCategory = async (
     }
     createSuccess(res, "Category updated successfully", updatedCategory);
   } catch (error) {
+    if (replyCatalogError(res, error)) return;
     const errorMessage =
       error instanceof Error ? error.message : "Something went wrong";
     badRequest(res, errorMessage);
@@ -583,13 +623,12 @@ export const DeleteCategory = async (
       badRequest(res, "Category ID is missing");
       return;
     }
-    const item = await Middleware.DeleteItembyId(Category, Number(id));
-    if (!item) {
-      badRequest(res, "Category not found");
-      return;
-    }
-    createSuccess(res, "category delete successfully");
+    // Only an empty category of the caller's own inventory (409 otherwise):
+    // the database cascades a category delete to its items.
+    const deleted = await CatalogService.deleteCategory(catalogActor(req), id);
+    createSuccess(res, "category delete successfully", deleted);
   } catch (error) {
+    if (replyCatalogError(res, error)) return;
     const errorMessage =
       error instanceof Error ? error.message : "Something went wrong";
     badRequest(res, errorMessage);
@@ -2741,7 +2780,16 @@ export const buildDashboardSummary = async (userData: JwtPayload) => {
     // People-centric counts (headcount, attendance, leave, expenses) leave
     // out employees the owner deleted; business totals (allUserIds) keep
     // their past sales.
-    const childIds = await dropDeletedUserIds(fullChildIds);
+    const peopleIds = await dropDeletedUserIds(fullChildIds);
+    // Admin dashboard: people figures count ACTIVE accounts only (a
+    // deactivated employee is not "team" and can't be present). Other roles
+    // keep the previous rule (everyone except deleted).
+    // Manager dashboard: same rule as admin (active accounts only) — a
+    // deactivated employee was still counted in "My Team" and diluted the
+    // attendance rate. Sales totals (allUserIds) still include them.
+    const childIds = (callerRole === "admin" || callerRole === "manager") && peopleIds.length
+      ? ((await User.findAll({ where: { id: { [Op.in]: peopleIds }, status: "active" }, attributes: ["id"], raw: true })) as any[]).map((r) => Number(r.id))
+      : peopleIds;
     // A manager is often personally operational too (holding their own
     // meetings, closing their own quotations/invoices, carrying their own
     // tasks/leave balance) — counting only childIds for those specific
@@ -2805,6 +2853,12 @@ export const buildDashboardSummary = async (userData: JwtPayload) => {
     // some form) for rate calculations — "late" is a separate boolean
     // column, not a status value, and isn't included here.
     const MARKED_STATUSES = ["in", "present", "out", "leaveApproved"];
+    // Admin dashboard: a window ends today (IST). Leave approved for a future
+    // date is stored as an attendance row ahead of time and was being counted.
+    // Manager dashboard: same bound — future-dated leaveApproved rows were
+    // counted in the manager's 7/30-day attendance and punctuality windows.
+    const windowFrom = (from: string) =>
+      callerRole === "admin" || callerRole === "manager" ? { [Op.gte]: from, [Op.lte]: todayDateOnly } : { [Op.gte]: from };
     // Two-stage expense approval: approvedByAdmin is actually the MANAGER's
     // sign-off, approvedBySuperAdmin is the admin/super_admin's final
     // sign-off (see UpdateExpense's own enforcement). "Pending" therefore
@@ -2853,7 +2907,12 @@ export const buildDashboardSummary = async (userData: JwtPayload) => {
       Meeting.count({
         where: {
           userId: { [Op.in]: allUserIds },
-          createdAt: { [Op.between]: [weekStart, weekEnd] },
+          // Admin dashboard: meetings SCHEDULED this week (Mon–Sun, IST), the
+          // same rule as the Meetings page's "Scheduled This Week". Other
+          // roles keep counting meetings created this week.
+          ...(callerRole === "admin"
+            ? { scheduledTime: { [Op.between]: [getISTWeekRange(now).from, getISTWeekRange(now).to] } }
+            : { createdAt: { [Op.between]: [weekStart, weekEnd] } }),
           // A cancelled meeting isn't a real meeting from the caller's point
           // of view — counting it made "Meetings (Week)" show a number the
           // Meetings module itself wouldn't reasonably back up.
@@ -2879,7 +2938,7 @@ export const buildDashboardSummary = async (userData: JwtPayload) => {
         where: {
           employee_id: { [Op.in]: childIds },
           status: { [Op.in]: MARKED_STATUSES },
-          date: { [Op.gte]: sevenDaysAgoDateOnly },
+          date: windowFrom(sevenDaysAgoDateOnly),
         },
       }),
       // Punctuality rate (last 30 days): marked days vs. how many were late.
@@ -2887,7 +2946,7 @@ export const buildDashboardSummary = async (userData: JwtPayload) => {
         where: {
           employee_id: { [Op.in]: childIds },
           status: { [Op.in]: MARKED_STATUSES },
-          date: { [Op.gte]: thirtyDaysAgoDateOnly },
+          date: windowFrom(thirtyDaysAgoDateOnly),
         },
       }),
       // FIX: late days must come from the SAME set as the denominator
@@ -2898,7 +2957,7 @@ export const buildDashboardSummary = async (userData: JwtPayload) => {
           employee_id: { [Op.in]: childIds },
           status: { [Op.in]: MARKED_STATUSES },
           late: true,
-          date: { [Op.gte]: thirtyDaysAgoDateOnly },
+          date: windowFrom(thirtyDaysAgoDateOnly),
         },
       }),
       // Task velocity
@@ -2941,6 +3000,30 @@ export const buildDashboardSummary = async (userData: JwtPayload) => {
     const leaveUsed = (leaveBalances as any[]).reduce((sum, b) => sum + (b.used || 0), 0);
     const leaveUtilizationRate = leaveAllocated > 0 ? Math.round((leaveUsed / leaveAllocated) * 1000) / 10 : null;
 
+    // Manager dashboard: task figures use the Tasks dashboard's own team and
+    // definitions (taskDashboard.service getTeamTaskHeadline — overdue = open
+    // and due before today, any date; completed = done in the last 30 days;
+    // completion % = completed ÷ (completed + open)). The all-time counts
+    // above stay for every other role.
+    let taskStats: any = {
+      total: taskTotalCount,
+      completed: taskCompletedCount,
+      overdue: taskOverdueCount,
+      completionRate: taskTotalCount > 0 ? Math.round((taskCompletedCount / taskTotalCount) * 1000) / 10 : null,
+    };
+    if (callerRole === "manager") {
+      const h = await getTeamTaskHeadline({ userId: Number(loggedInId), role: "manager", companyId: callerCompanyId }, 30);
+      taskStats = {
+        total: h.completed + h.pending,
+        completed: h.completed,
+        pending: h.pending,
+        overdue: h.overdue,
+        dueToday: h.dueToday,
+        completionRate: h.completionRate,
+        period: { from: h.range.from, to: h.range.to, days: h.range.days },
+      };
+    }
+
     const headcountByBranch = (headcountByBranchRaw as any[]).map((r) => ({
       branchId: r.branchId,
       count: Number(r.count),
@@ -2957,12 +3040,7 @@ export const buildDashboardSummary = async (userData: JwtPayload) => {
       kpis: {
         attendanceRateLast7Days,
         punctualityRateLast30Days,
-        taskStats: {
-          total: taskTotalCount,
-          completed: taskCompletedCount,
-          overdue: taskOverdueCount,
-          completionRate: taskTotalCount > 0 ? Math.round((taskCompletedCount / taskTotalCount) * 1000) / 10 : null,
-        },
+        taskStats,
         leaveUtilizationRate,
         headcountByBranch,
       },
@@ -3103,6 +3181,54 @@ export const getTopPerformers = async (
 // second, guessed definition of "collected", this reports the one number
 // the data actually supports.
 // ============================================================
+// ============================================================
+// Admin dashboard money cards (admin role only, the caller's active company).
+// The old cards summed whatever the "recent 5" lists returned. These are the
+// real totals, using the existing rules:
+//   orders    the Sales Target rule (salesTarget.service COUNTED_ORDER_STATUSES):
+//             draft / imported / sent / accepted count; cancelled / rejected /
+//             deleted don't. Amount = quotation.totalValue (before GST).
+//             A Tally re-import of the same document (same guid) counts once.
+//   invoices  final = isFinalized, not cancelled / rejected / deleted.
+//             Draft = not finalized, status draft / sent (shown separately,
+//             never counted as revenue).
+//   payments  SalesVera stores no payment records, so collected is null.
+// ============================================================
+export const getAdminSalesSummary = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userData = req.userData as JwtPayload;
+    const companyId = (userData as any)?.companyId ? Number((userData as any).companyId) : null;
+    if (!companyId) { badRequest(res, "No active company"); return; }
+    const one = async (sql: string) =>
+      ((await sequelize.query(sql, { replacements: { companyId }, type: QueryTypes.SELECT })) as any[])[0] || {};
+    const [orders, finals, drafts] = await Promise.all([
+      one(`SELECT COUNT(*)::int AS count, COALESCE(SUM(v), 0)::float AS total FROM (
+             SELECT DISTINCT ON (COALESCE(NULLIF(q."guid", ''), 'id:' || q."id"))
+                    COALESCE(NULLIF(q."quotation"->>'totalValue', '')::numeric, 0) AS v
+             FROM "quotations" q
+             WHERE q."companyId" = :companyId AND q."status" IN ('draft', 'imported', 'sent', 'accepted')
+             ORDER BY COALESCE(NULLIF(q."guid", ''), 'id:' || q."id"), q."id"
+           ) d`),
+      one(`SELECT COUNT(*)::int AS count, COALESCE(SUM(COALESCE(NULLIF(i."invoice"->>'totalValue', '')::numeric, 0)), 0)::float AS total
+           FROM "invoices" i
+           WHERE i."companyId" = :companyId AND i."isFinalized" = true
+             AND i."status" NOT IN ('cancelled', 'rejected', 'deleted')`),
+      one(`SELECT COUNT(*)::int AS count, COALESCE(SUM(COALESCE(NULLIF(i."invoice"->>'totalValue', '')::numeric, 0)), 0)::float AS total
+           FROM "invoices" i
+           WHERE i."companyId" = :companyId AND COALESCE(i."isFinalized", false) = false
+             AND i."status" IN ('draft', 'sent')`),
+    ]);
+    createSuccess(res, "Admin sales summary fetched", {
+      orders: { count: orders.count ?? 0, total: orders.total ?? 0 },
+      finalInvoices: { count: finals.count ?? 0, total: finals.total ?? 0 },
+      draftInvoices: { count: drafts.count ?? 0, total: drafts.total ?? 0 },
+      collected: null,
+    });
+  } catch (error) {
+    badRequest(res, error instanceof Error ? error.message : "Something went wrong");
+  }
+};
+
 export const getMonthlyRevenue = async (req: Request, res: Response): Promise<void> => {
   try {
     const userData = req.userData as JwtPayload;
@@ -3122,11 +3248,24 @@ export const getMonthlyRevenue = async (req: Request, res: Response): Promise<vo
     startDate.setMonth(startDate.getMonth() - (months - 1));
     startDate.setHours(0, 0, 0, 0);
 
-    const where: any = {
-      userId: { [Op.in]: scopedIds },
-      status: { [Op.notIn]: ["cancelled", "deleted"] },
-      createdAt: { [Op.gte]: startDate },
-    };
+    // ?finalOnly=1 (admin dashboard): final invoices only, by the IST month they
+    // were finalized. Without it the response is exactly as before.
+    const finalOnly = String(req.query.finalOnly || "") === "1";
+    const where: any = finalOnly
+      ? {
+          userId: { [Op.in]: scopedIds },
+          isFinalized: true,
+          status: { [Op.notIn]: ["cancelled", "deleted", "rejected"] },
+          [Op.and]: [literal(`COALESCE("finalizedAt", "createdAt") >= '${startDate.toISOString()}'`)],
+        }
+      : {
+          userId: { [Op.in]: scopedIds },
+          status: { [Op.notIn]: ["cancelled", "deleted"] },
+          createdAt: { [Op.gte]: startDate },
+        };
+    const monthExpr = finalOnly
+      ? literal(`to_char(COALESCE("finalizedAt", "createdAt") AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM')`)
+      : fn("to_char", col("createdAt"), "YYYY-MM");
     if (callerCompanyId) {
       where.companyId = { [Op.or]: [callerCompanyId, null] };
     }
@@ -3134,15 +3273,18 @@ export const getMonthlyRevenue = async (req: Request, res: Response): Promise<vo
     const rows: any[] = await Invoices.findAll({
       where,
       attributes: [
-        [fn("to_char", col("createdAt"), "YYYY-MM"), "month"],
+        [monthExpr, "month"],
         [fn("SUM", literal(`CAST("invoice"->>'totalValue' AS DOUBLE PRECISION)`)), "revenue"],
+        ...(finalOnly ? [[fn("COUNT", col("id")), "count"] as any] : []),
       ],
-      group: [fn("to_char", col("createdAt"), "YYYY-MM") as any],
+      group: [monthExpr as any],
       raw: true,
     });
 
     const revenueByMonth = new Map<string, number>();
     rows.forEach((r: any) => revenueByMonth.set(r.month, Number(r.revenue) || 0));
+    const countByMonth = new Map<string, number>();
+    rows.forEach((r: any) => countByMonth.set(r.month, Number(r.count) || 0));
 
     // Fill every month in the window, even ones with zero invoices — a real
     // empty month must show as 0, not silently disappear from the chart.
@@ -3155,6 +3297,7 @@ export const getMonthlyRevenue = async (req: Request, res: Response): Promise<vo
         month: key,
         label: monthLabels[cursor.getMonth()],
         revenue: Math.round((revenueByMonth.get(key) ?? 0) * 100) / 100,
+        ...(finalOnly ? { invoices: countByMonth.get(key) ?? 0 } : {}),
       });
       cursor.setMonth(cursor.getMonth() + 1);
     }
@@ -3497,6 +3640,8 @@ export const addSubCategory = async (
       badRequest(res, "CategoryId is required");
       return;
     }
+    // Admin / owner only, and only into a category of their own inventory.
+    await CatalogService.assertOwnCategory(catalogActor(req), CategoryId);
     const cleanName = sub_category_name.trim();
     const normalizedName = cleanName.replace(/\s+/g, "").toLowerCase();
     const existingSubCategory = await SubCategory.findOne({
@@ -3512,12 +3657,14 @@ export const addSubCategory = async (
       },
     });
     if (existingSubCategory) {
-      badRequest(res, "Sub category already exists");
+      badRequest(res, "An item with this name already exists in this category");
       return;
     }
     // Optional inventory fields (modules/inventory) — absent for services and
     // for every caller that doesn't send them, which then behaves as before.
     const stockInput = InventoryService.parseStockInput(req.body);
+    const itemType = parseItemType(req.body?.itemType);
+    if (itemType === "service" && stockInput.trackStock) throw new ServiceError(SERVICE_NO_STOCK, 400, { code: "SERVICE_NO_STOCK" });
     // Tally connected → Track stock can't be switched on from here.
     await InventoryService.assertStockSettingsEditable((userData as any)?.companyId, null, stockInput);
     const subCategory = await SubCategory.create({
@@ -3533,9 +3680,11 @@ export const addSubCategory = async (
       hsnCode:hsnCode ?? null,
       baseUnit:baseUnit ?? null,
       secondaryUnit:secondaryUnit ?? null,
-      gstedit:gstedit ?? null,
-      totaledit:totaledit ?? null,
-      discountedit:discountedit ?? null
+      // Not sent → Fixed (the columns are NOT NULL DEFAULT false; null was refused).
+      gstedit:gstedit ?? false,
+      totaledit:totaledit ?? false,
+      discountedit:discountedit ?? false,
+      ...(itemType ? { itemType } : {}),
     });
     if (InventoryService.hasStockInput(stockInput)) {
       const actor = { userId: Number(loggedInId), role: String(userData?.role) };
@@ -3546,6 +3695,7 @@ export const addSubCategory = async (
     }
     createSuccess(res, "Sub category created successfully", subCategory);
   } catch (error) {
+    if (replyCatalogError(res, error)) return;
     const errorMessage =
       error instanceof Error ? error.message : "Something went wrong";
     badRequest(res, errorMessage);
@@ -3570,11 +3720,12 @@ export const updateSubCategory = async (req: Request, res: Response) => {
 
     const { sub_category_name, amount, tax, CategoryId,status,baseUnit,secondaryUnit,discountedit,gstedit,totaledit,hsnCode} = req.body;
 
-    // Check if subcategory exists
-    const existingSubCategory = await SubCategory.findByPk(id);
-    if (!existingSubCategory) {
-      badRequest(res, "Sub category not found");
-      return;
+    // Admin / owner of this inventory only; another company's item → 404.
+    const { item: existingSubCategory } = await CatalogService.assertOwnItem(catalogActor(req), id);
+    // Moving it to another category: that one must be theirs too.
+    if (CategoryId !== undefined && CategoryId !== null && CategoryId !== "" &&
+        Number(CategoryId) !== Number(existingSubCategory.CategoryId)) {
+      await CatalogService.assertOwnCategory(catalogActor(req), CategoryId);
     }
 
     const object: any = {};
@@ -3587,8 +3738,12 @@ export const updateSubCategory = async (req: Request, res: Response) => {
       object.amount = amount;
     }
 
+    // GST lives in two columns: "text" (what GET /getsubcategory returns as
+    // tax and what proforma locks read first) and "gst" (what the export
+    // reads first). Create and the bulk upload write both, so edit does too.
     if (tax !== undefined) {
-      object.text = tax; // or text (based on your schema)
+      object.text = tax;
+      object.gst = tax;
     }
 
     if (CategoryId !== undefined) {
@@ -3619,6 +3774,17 @@ export const updateSubCategory = async (req: Request, res: Response) => {
     if( hsnCode !== undefined){
       object.hsnCode = hsnCode;
     }
+    // Product / service. A service can't track stock: checked against what
+    // the item will be after this save (sent value, else the saved one).
+    const itemType = parseItemType(req.body?.itemType);
+    if (itemType) object.itemType = itemType;
+    {
+      const nextType = itemType ?? (existingSubCategory as any).itemType;
+      const nextTrack = req.body?.trackStock !== undefined
+        ? req.body.trackStock === true || req.body.trackStock === "true"
+        : !!(existingSubCategory as any).trackStock;
+      if (nextType === "service" && nextTrack) throw new ServiceError(SERVICE_NO_STOCK, 400, { code: "SERVICE_NO_STOCK" });
+    }
 
     object.managerId = loggedInId;
 
@@ -3642,7 +3808,7 @@ export const updateSubCategory = async (req: Request, res: Response) => {
       });
 
       if (duplicate) {
-        badRequest(res, "Sub category already exists");
+        badRequest(res, "An item with this name already exists in this category");
         return;
       }
     }
@@ -3681,8 +3847,24 @@ export const updateSubCategory = async (req: Request, res: Response) => {
     );
 
   } catch (error) {
+    if (replyCatalogError(res, error)) return;
     const errorMessage =
       error instanceof Error ? error.message : "Something went wrong";
+    badRequest(res, errorMessage);
+  }
+};
+
+// DELETE /admin/deletesubcategory/:id — admin / owner of this inventory.
+// 409 when anything uses the item (orders, proformas, leads, targets,
+// meetings, incentive rules, stock sales) or when it comes from Tally.
+export const deleteSubCategory = async (req: Request, res: Response) => {
+  try {
+    const { images, ...deleted } = await CatalogService.deleteItem(catalogActor(req), req.params?.id);
+    await removeImageFiles(images);
+    createSuccess(res, "Item deleted", deleted);
+  } catch (error) {
+    if (replyCatalogError(res, error)) return;
+    const errorMessage = error instanceof Error ? error.message : "Something went wrong";
     badRequest(res, errorMessage);
   }
 };
@@ -4400,6 +4582,21 @@ export const assignEmployeeShift = async (req: Request, res: Response): Promise<
 
 
 
+/** GET /admin/salesorder/sales-people — the sale order form's "Sales person" choices (empty for employees). */
+export const getSalesPeopleForOrder = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const data = await listSalesPeople(req.userData as JwtPayload);
+    res.status(200).json({ success: true, message: "Sales people", data });
+  } catch (error) {
+    if (error instanceof ServiceError) {
+      badRequest(res, error.message, error.meta ?? {});
+      return;
+    }
+    console.error("Sales people error:", error);
+    res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
 export const addQuotation2 = async (req: Request, res: Response): Promise<void> => {
   try {
     const userData = req.userData as JwtPayload;
@@ -4449,6 +4646,10 @@ export const addQuotation2 = async (req: Request, res: Response): Promise<void> 
     //    return
     // }
 
+    // Who the sale counts for (target + incentives). Default: the creator.
+    // Admin / owner / manager may give it to someone in their scope.
+    const salesPersonId = await resolveSalesPerson(userData, data.salesPersonId);
+
     const quotationNumber = await generateQuotationNumber();
 
     // ✅ Create quotation
@@ -4458,12 +4659,13 @@ export const addQuotation2 = async (req: Request, res: Response): Promise<void> 
     const actor = { userId: Number(userData.userId), role: String(userData.role) };
     const quotation = await sequelize.transaction(async (transaction) => {
       const created = await Quotations.create({
-        userId: Number(userData.userId),
+        userId: salesPersonId,
         quotationNumber: quotationNumber,
         companyId: data.companyId || 0,
         customerName: data.customerName,
         referenceNumber: data.referenceNumber,
-        quotation: data,
+        // Created for someone else: the document keeps who entered it.
+        quotation: salesPersonId === Number(userData.userId) ? data : { ...data, salesPersonId, enteredById: Number(userData.userId) },
         status: data.status || "draft",
         isConsumed: false,
         guid: data.guid || null,
@@ -4512,7 +4714,9 @@ export const getQuotationPdfList2 = async (req: Request, res: Response) => {
     const companyName = String(req.query.companyName || "").toLowerCase();
 
     // ✅ Validate status
-    const allowedStatus = ["draft", "accepted", "rejected", "cancelled", "sent", "imported"];
+    // "not_cancelled": every order that still counts (same statuses as the
+    // Sales Target rule and the admin dashboard's Sales Orders card).
+    const allowedStatus = ["draft", "accepted", "rejected", "cancelled", "sent", "imported", "not_cancelled"];
     if (status && !allowedStatus.includes(status)) {
       return badRequest(res, "Invalid status value");
     }
@@ -4561,7 +4765,9 @@ export const getQuotationPdfList2 = async (req: Request, res: Response) => {
     //   whereCondition.companyId = { [Op.or]: [callerCompanyId, null] };
     // }
     // // ✅ Status filter
-    if (status) {
+    if (status === "not_cancelled") {
+      whereCondition.status = { [Op.in]: ["draft", "imported", "sent", "accepted"] };
+    } else if (status) {
       whereCondition.status = status;
     }
 
@@ -4573,6 +4779,21 @@ if (companyName) {
     ),
   ];
 }
+
+    // Search box (Sales Order page): order number, reference, customer,
+    // bill-to or company name, partial and case-insensitive. Older rows keep
+    // the details one level deeper (quotation.quotation), so both are checked.
+    const search = String(req.query.search || "").trim().slice(0, 100);
+    if (search) {
+      const like = sequelize.escape(`%${search.replace(/[\\%_]/g, (m) => "\\" + m)}%`);
+      const fields = [
+        `"quotationNumber"`, `"referenceNumber"`, `"customerName"`,
+        `("quotation"->>'companyName')`, `("quotation"->>'billToName')`, `("quotation"->>'customerName')`,
+        `("quotation"->'quotation'->>'companyName')`, `("quotation"->'quotation'->>'billToName')`, `("quotation"->'quotation'->>'customerName')`,
+      ];
+      const searchSql = literal(`(${fields.map((x) => `${x} ILIKE ${like}`).join(" OR ")})`);
+      whereCondition[Op.and] = [...(whereCondition[Op.and] || []), searchSql];
+    }
 
 // console.log("Where condition for getQuotationPdfList2:", JSON.stringify(whereCondition, null, 2));
 
@@ -4702,7 +4923,7 @@ export const getMyClients = async (req: Request, res: Response): Promise<void> =
       return;
     }
 
-    const { page = 1, limit = 10, search, customerType, city, state } = req.query as any;
+    const { page = 1, limit = 10, search, customerType, city, state, sort, dir } = req.query as any;
 
     const pageNumber = Math.max(1, Math.floor(Number(page)) || 1);
     const pageLimit = Math.min(Math.max(1, Math.floor(Number(limit)) || 10), 100);
@@ -4732,8 +4953,19 @@ export const getMyClients = async (req: Request, res: Response): Promise<void> =
         "id", "name", "email", "mobile", "companyName", "customerType",
         "city", "state", "country", "pincode", "address", "gstNumber",
         "userId", "createdAt",
+        // Read-only visit figures, counted the same way as the client's
+        // details page (every meeting with this client).
+        [literal(`(SELECT COUNT(*)::int FROM meetings m WHERE m.meeting_user_id = "MeetingUser"."id")`), "meetingCount"],
+        [literal(`(SELECT MAX(m.meeting_time_in) FROM meetings m WHERE m.meeting_user_id = "MeetingUser"."id")`), "lastVisitAt"],
       ],
-      order: [["createdAt", "DESC"], ["id", "DESC"]],
+      // Optional sort (default unchanged: newest added first).
+      order: (() => {
+        const d = String(dir).toLowerCase() === "asc" ? "ASC" : "DESC";
+        if (sort === "lastVisit") return [[literal(`"lastVisitAt" ${d} NULLS LAST`)], ["id", "DESC"]] as any;
+        if (sort === "meetings") return [[literal(`"meetingCount" ${d}`)], ["id", "DESC"]] as any;
+        if (sort === "added") return [["createdAt", d], ["id", d]] as any;
+        return [["createdAt", "DESC"], ["id", "DESC"]];
+      })(),
       limit: pageLimit,
       offset,
     });
@@ -5025,7 +5257,8 @@ export const getClientDetails = async (req: Request, res: Response): Promise<voi
       meetingImages,
       stats: {
         totalMeetings: userMeetings.length,
-        completedMeetings: userMeetings.filter((m: any) => m.status === "completed").length,
+        // A checked-out meeting is stored as "out" ("completed" kept for old rows).
+        completedMeetings: userMeetings.filter((m: any) => m.status === "out" || m.status === "completed").length,
         pendingMeetings: userMeetings.filter((m: any) => m.status === "pending" || m.status === "scheduled").length,
         totalCompanyMeetings: companyMeetings.length,
         totalImages: meetingImages.length,

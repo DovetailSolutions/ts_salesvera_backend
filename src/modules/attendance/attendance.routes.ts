@@ -3,6 +3,7 @@ import { tokenCheck } from "../../config/jwtVerify";
 import { checkPermission } from "../../config/checkPermission";
 import getUploadMiddleware from "../../config/fileUploads";
 import * as AttendanceController from "./attendance.controller";
+import { authorizeRoles, ADMIN_ONLY } from "../../app/middlewear/rbac";
 import { handleAttendancePhoto } from "./attendancePhotoUpload";
 
 // ============================================================
@@ -62,6 +63,21 @@ router.get(
   tokenCheck,
   checkPermission("attendance", "view"),
   AttendanceController.getTeamTravelSummary
+);
+
+// Field Operations → Daily Mileage Logs (range), read: admin + manager (team).
+router.get("/sales-team/travel-log", tokenCheck, checkPermission("attendance", "view"), AttendanceController.getTeamTravelLog);
+// Field Operations → Overview counts.
+router.get("/field-ops/overview", tokenCheck, checkPermission("attendance", "view"), AttendanceController.getFieldOpsOverview);
+// Recalculate never-calculated / failed days from saved locations, and
+// approve or reject an allowance held on a "partial" day. Admin / owner only;
+// team scope is checked in the service and every change is audit-logged.
+router.post("/sales-team/travel/recalculate", tokenCheck, authorizeRoles(...ADMIN_ONLY), AttendanceController.recalculateTeamTravel);
+router.post(
+  "/sales-person/:userId/travel/:date/allowance",
+  tokenCheck,
+  authorizeRoles(...ADMIN_ONLY),
+  AttendanceController.decideHeldTravelAllowance
 );
 
 

@@ -1,4 +1,4 @@
-import { Op, Sequelize } from "sequelize";
+import { Op, QueryTypes, Sequelize } from "sequelize";
 import bcrypt from "bcrypt";
 import { ServiceError } from "../shared/serviceError";
 import {
@@ -9,6 +9,7 @@ import {
   Branch,
   Department,
   TenantSetupStatus,
+  sequelize,
 } from "../../config/dbConnection";
 import * as SetupTracking from "../setupTracking/setupTracking.service";
 import * as SubscriptionRepo from "../subscription/subscription.repository";
@@ -100,6 +101,65 @@ export const getDashboardStats = async () => {
     recentUsers,
     recentCompanies,
     setupStats,
+  };
+};
+
+// ============================================================
+// "Needs attention" for the Super Admin home: tenants whose access has ended
+// or ends within 7 days, pending extension requests, companies with no admin
+// and tenants whose setup hasn't started. Read-only; uses the same rules as
+// deriveEffectiveStatus / getBlockedTenantStatus (latest subscription per
+// tenant; no subscription row = unrestricted, so never listed).
+// ============================================================
+const ATTENTION_LIMIT = 20;
+export const getAttention = async () => {
+  const q = (sql: string) => sequelize.query(sql, { type: QueryTypes.SELECT, replacements: { limit: ATTENTION_LIMIT } }) as Promise<any[]>;
+  const latestSubs = `
+    WITH latest AS (
+      SELECT DISTINCT ON (s."userId") s.id, s."userId", s.status, s."endDate"
+      FROM subscriptions s ORDER BY s."userId", s.id DESC
+    )
+    SELECT l.id AS "subscriptionId", l."userId", l.status, l."endDate",
+           TRIM(CONCAT(u."firstName", ' ', COALESCE(u."lastName", ''))) AS "ownerName", u.email,
+           CEIL(EXTRACT(EPOCH FROM (l."endDate" - NOW())) / 86400)::int AS "daysLeft"
+    FROM latest l JOIN users u ON u.id = l."userId" AND u.status <> 'delete'`;
+  const [expired, expiring, requests, noAdmin, setupPending] = await Promise.all([
+    q(`${latestSubs}
+       WHERE l.status IN ('EXPIRED','CANCELLED','PAYMENT_FAILED','SUSPENDED') OR l."endDate" < NOW()
+       ORDER BY l."endDate" DESC LIMIT :limit`),
+    q(`${latestSubs}
+       WHERE l.status IN ('TRIALING','ACTIVE','PAST_DUE') AND l."endDate" >= NOW() AND l."endDate" <= NOW() + INTERVAL '7 days'
+       ORDER BY l."endDate" ASC LIMIT :limit`),
+    q(`SELECT r.id, r."publicId", r."ownerUserId", r."requestType", r."requestedDurationDays",
+              r."requestedEmployeeLimit", r."requestedPlanId", r.reason, r."createdAt",
+              TRIM(CONCAT(u."firstName", ' ', COALESCE(u."lastName", ''))) AS "ownerName", u.email
+       FROM access_extension_requests r JOIN users u ON u.id = r."ownerUserId"
+       WHERE r.status = 'pending' ORDER BY r."createdAt" ASC LIMIT :limit`),
+    q(`SELECT c.id, c."companyName", c."userId" AS "ownerUserId",
+              TRIM(CONCAT(u."firstName", ' ', COALESCE(u."lastName", ''))) AS "ownerName"
+       FROM companies c LEFT JOIN users u ON u.id = c."userId"
+       WHERE c."adminId" IS NULL ORDER BY c."createdAt" DESC LIMIT :limit`),
+    q(`SELECT u.id AS "userId", TRIM(CONCAT(u."firstName", ' ', COALESCE(u."lastName", ''))) AS "ownerName", u.email, u."createdAt"
+       FROM users u
+       LEFT JOIN tenant_setup_status t ON t."userId" = u.id
+       WHERE u.role = 'user' AND u.status <> 'delete' AND t."overrideStatus" IS NULL
+         AND NOT EXISTS (SELECT 1 FROM companies c WHERE c."userId" = u.id)
+         AND NOT EXISTS (SELECT 1 FROM users a WHERE a."tenantId" = u.id AND a.role = 'admin' AND a.status <> 'delete')
+       ORDER BY u."createdAt" DESC LIMIT :limit`),
+  ]);
+  const withState = (rows: any[]) => rows.map((r) => ({
+    ...r,
+    state: ["CANCELLED", "PAYMENT_FAILED", "SUSPENDED"].includes(r.status) ? r.status
+      : r.daysLeft < 0 || r.status === "EXPIRED" ? "EXPIRED"
+      : r.daysLeft === 0 ? "EXPIRES_TODAY" : "EXPIRING_SOON",
+  }));
+  return {
+    expired: withState(expired),
+    expiringSoon: withState(expiring),
+    extensionRequests: requests,
+    companiesWithoutAdmin: noAdmin,
+    setupPending,
+    limit: ATTENTION_LIMIT,
   };
 };
 
@@ -917,7 +977,7 @@ const deriveEffectiveStatus = (subscription: any): string => {
   return subscription.status;
 };
 
-export const listTenantSubscriptions = async (params: { page: number; limit: number; offset: number; search?: string }) => {
+export const listTenantSubscriptions = async (params: { page: number; limit: number; offset: number; search?: string; userId?: number }) => {
   const { rows, count } = await SubscriptionRepo.findAllSubscriptionsPaginated(params);
 
   // PERF: this used to await getUsageSummary(userId) per row — a subscription

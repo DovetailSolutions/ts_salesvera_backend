@@ -180,12 +180,14 @@ export const findAttendanceRowsForBulk = (employeeIds: number[], dates: string[]
     },
   });
 
+// Returns the created rows (with ids) so the caller can follow up on them.
 export const saveBulkAttendance = (toUpdate: any[], toCreate: any[]) =>
   sequelize.transaction(async (t) => {
     await Promise.all(toUpdate.map((row) => row.save({ transaction: t })));
     if (toCreate.length > 0) {
-      await Attendance.bulkCreate(toCreate as any, { transaction: t });
+      return Attendance.bulkCreate(toCreate as any, { transaction: t });
     }
+    return [] as any[];
   });
 
 export const findUsersWithAttendanceForMonth = (params: {

@@ -7,8 +7,11 @@ import { Sequelize, DataTypes, Model, Optional } from "sequelize";
 // this is separate from the checklist itself (which is computed live).
 // ============================================================
 
-export type SetupEntityType = "tenant" | "company";
-export type SetupAuditAction = "created" | "skipped" | "completed" | "reopened" | "item_added";
+// "permission": permission grants / revokes for one person (entityId =
+// that user) — written by app/controller/permission.ts, read by Manager
+// Capabilities' "Recent changes". Setup Tracking only reads tenant/company.
+export type SetupEntityType = "tenant" | "company" | "permission";
+export type SetupAuditAction = "created" | "skipped" | "completed" | "reopened" | "item_added" | "granted" | "revoked";
 
 interface SetupAuditLogAttributes {
   id: number;
@@ -42,10 +45,10 @@ export class SetupAuditLog
     SetupAuditLog.init(
       {
         id: { type: DataTypes.INTEGER, autoIncrement: true, primaryKey: true },
-        entityType: { type: DataTypes.ENUM("tenant", "company"), allowNull: false },
+        entityType: { type: DataTypes.ENUM("tenant", "company", "permission"), allowNull: false },
         entityId: { type: DataTypes.INTEGER, allowNull: false },
         action: {
-          type: DataTypes.ENUM("created", "skipped", "completed", "reopened", "item_added"),
+          type: DataTypes.ENUM("created", "skipped", "completed", "reopened", "item_added", "granted", "revoked"),
           allowNull: false,
         },
         actorId: { type: DataTypes.INTEGER, allowNull: true },

@@ -443,3 +443,95 @@ export const getManagerCapabilitiesOverview = async (
     ...details,
   };
 };
+
+// ============================================================
+// Manager Capabilities — cascade preview and change history.
+// Same access rule as getManagerCapabilities: the manager must exist, be a
+// manager, and (except super_admin) sit inside the caller's own org.
+// ============================================================
+const assertManagerAccess = async (
+  loggedInId: number,
+  role: string | undefined,
+  callerCompanyId: number | null,
+  managerId: number
+) => {
+  if (!managerId || Number.isNaN(managerId)) throw new ServiceError("A valid managerId is required");
+  const [target, orgIds]: [any, number[] | null] = await Promise.all([
+    User.findOne({ where: { id: managerId }, attributes: ["id", "role", "firstName", "lastName"] }),
+    role !== "super_admin" ? resolveOrgIds(loggedInId, role, callerCompanyId) : Promise.resolve(null),
+  ]);
+  if (!target || target.role !== "manager") throw new ServiceError("Manager not found", 404);
+  if (role !== "super_admin" && !orgIds!.includes(managerId)) {
+    throw new ServiceError("You are not authorized to view this manager's capabilities", 403);
+  }
+  return target;
+};
+
+// What revoking these permissions from the manager would also take from the
+// people under them (permission.ts revoke cascades to every subordinate).
+// Read-only: counts the subordinates' own permission rows it would delete.
+export const getRevokePreview = async (
+  loggedInId: number,
+  role: string | undefined,
+  callerCompanyId: number | null,
+  managerId: number,
+  rawPermissionIds: unknown
+) => {
+  await assertManagerAccess(loggedInId, role, callerCompanyId, managerId);
+  const permissionIds = Array.from(
+    new Set((Array.isArray(rawPermissionIds) ? rawPermissionIds : []).map(Number).filter((n) => Number.isInteger(n) && n > 0))
+  );
+  if (!permissionIds.length) throw new ServiceError("permissionIds[] is required");
+  // Imported lazily: the permission controller pulls in a lot at load time.
+  const { getSubordinateIdsDown } = await import("../../app/controller/permission");
+  const subordinates = await getSubordinateIdsDown(managerId);
+  const rows: any[] = subordinates.length
+    ? await UserPermission.findAll({
+        where: { userId: { [Op.in]: subordinates }, permissionId: { [Op.in]: permissionIds } },
+        attributes: ["userId", "permissionId"],
+      })
+    : [];
+  const byPermission: Record<number, number> = {};
+  for (const id of permissionIds) byPermission[id] = 0;
+  for (const r of rows) byPermission[Number(r.permissionId)] = (byPermission[Number(r.permissionId)] || 0) + 1;
+  return {
+    managerId,
+    teamSize: subordinates.length,
+    peopleAffected: new Set(rows.map((r) => Number(r.userId))).size,
+    rowsAffected: rows.length,
+    byPermission,
+  };
+};
+
+// Recent grant / revoke events for this manager (setup_audit_log,
+// entityType "permission"), newest first, with the actor's name.
+export const getPermissionHistory = async (
+  loggedInId: number,
+  role: string | undefined,
+  callerCompanyId: number | null,
+  managerId: number,
+  limit = 30
+) => {
+  await assertManagerAccess(loggedInId, role, callerCompanyId, managerId);
+  const { SetupAuditLog } = await import("../../app/model/setupAuditLog");
+  const rows: any[] = await SetupAuditLog.findAll({
+    where: { entityType: "permission", entityId: managerId },
+    order: [["createdAt", "DESC"]],
+    limit: Math.min(Math.max(Number(limit) || 30, 1), 100),
+  });
+  const actorIds = Array.from(new Set(rows.map((r) => Number(r.actorId)).filter(Boolean)));
+  const actors: any[] = actorIds.length
+    ? await User.findAll({ where: { id: { [Op.in]: actorIds } }, attributes: ["id", "firstName", "lastName", "role"] })
+    : [];
+  const nameOf = new Map(actors.map((a) => [Number(a.id), [a.firstName, a.lastName].filter(Boolean).join(" ").trim() || `User #${a.id}`]));
+  return rows.map((r) => ({
+    id: r.id,
+    action: r.action,
+    at: r.createdAt,
+    actorId: r.actorId,
+    actorName: r.actorId ? nameOf.get(Number(r.actorId)) ?? `User #${r.actorId}` : "System",
+    actorRole: r.actorRole,
+    permissions: Array.isArray(r.detail?.permissions) ? r.detail.permissions : [],
+    cascadeRevoked: Number(r.detail?.cascadeRevoked || 0),
+  }));
+};
