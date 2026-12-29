@@ -5,6 +5,9 @@ export class MeetingImage extends Model {
   public meetingId!: number;
   public meetingUserId!: number;
   public image!: string;
+  // 'in'  = attached when the meeting was created (meeting-in)
+  // 'out' = attached when the employee ended the meeting (meeting-out)
+  public stage!: "in" | "out";
 }
 
 export const MeetingImageModel = (sequelize: Sequelize) => {
@@ -30,6 +33,12 @@ export const MeetingImageModel = (sequelize: Sequelize) => {
 
       image: {
         type: DataTypes.STRING,
+      },
+
+      stage: {
+        type: DataTypes.STRING(10),
+        allowNull: false,
+        defaultValue: "in",
       },
     },
     {

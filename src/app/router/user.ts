@@ -13,7 +13,7 @@ import { tokenCheck as allStaffTokenCheck } from "../../config/jwtVerify";
 import { checkPermission, checkInvoiceCreatePermission, checkInvoiceViewPermission } from "../../config/checkPermission";
 import { authorizeRoles } from "../middlewear/rbac";
 import getUploadMiddleware from "../../config/fileUploads";
-import { handleCreateMeetingFiles, handleMeetingInPhoto, handleMeetingOutPhoto } from "../../modules/meeting/meetingPhoto";
+import { handleCreateMeetingFiles, handleMeetingInPhoto, handleMeetingOutFiles } from "../../modules/meeting/meetingPhoto";
 import { requireTrustedDevice } from "../../modules/attendanceSecurity/deviceGate";
 // Device security (users.isDeviceSecurityRequired): from a new, unapproved
 // device these are blocked until an admin approves it — like punch-in.
@@ -50,7 +50,7 @@ router.post(
 );
 router.get("/clientmeeting",tokenCheck,Controller.getLastMeeting)
 router.get("/my-clients", tokenCheck, Controller.getMyClients)
-router.post("/endmeeting", tokenCheck, meetingDevice, handleMeetingOutPhoto, Controller.EndMeeting);
+router.post("/endmeeting", tokenCheck, meetingDevice, handleMeetingOutFiles, Controller.EndMeeting);
 router.get("/getmeetinglist", tokenCheck, Controller.GetMeetingList);
 router.post("/scheduledupdate", tokenCheck, meetingDevice, handleMeetingInPhoto, Controller.scheduled);
 router.post("/logout", tokenCheck, Controller.Logout);
@@ -211,7 +211,7 @@ router.get("/meetings/dashboard", tokenCheck, authorizeRoles("manager"), checkPe
 // Route aliases for Meetings (supports both /createmeeting, /scheduledupdate, /endmeeting AND /meeting/add, /meeting/start, /meeting/end)
 router.post("/meeting/add", tokenCheck, meetingDevice, handleCreateMeetingFiles, Controller.CreateMeeting);
 router.post("/meeting/start", tokenCheck, meetingDevice, handleMeetingInPhoto, Controller.scheduled);
-router.post("/meeting/end", tokenCheck, meetingDevice, handleMeetingOutPhoto, Controller.EndMeeting);
+router.post("/meeting/end", tokenCheck, meetingDevice, handleMeetingOutFiles, Controller.EndMeeting);
 export default router;
 
 
