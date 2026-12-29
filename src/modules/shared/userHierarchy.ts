@@ -233,6 +233,9 @@ export const collectUserCompanyIds = async (
 // acted in, the team is therefore the union of every company admin's
 // creator tree (minus the caller). A company with a single admin resolves to
 // exactly that admin's own tree, i.e. the previous result. Managers,
+
+
+
 // employees and owners are never company admins, so they are unaffected.
 const companyAdminRootsFor = async (userId: number, companyId: number): Promise<number[] | null> => {
   const [company, links]: [any, any[]] = await Promise.all([
