@@ -16,7 +16,13 @@ import { User } from "../../config/dbConnection";
 //   meetingOutPhoto  POST /api/endmeeting, POST /api/meeting/end
 // JPG / PNG / WEBP, max 5 MB. Requests without a file (plain JSON) work
 // exactly as before.
+//
+// Meeting-out also accepts multiple attachment images in the field
+// `meetingOutImages` (up to MEETING_OUT_IMAGES_MAX), stored in meeting_images
+// with stage "out". These are optional and independent of meetingOutPhoto.
 // ============================================================
+
+export const MEETING_OUT_IMAGES_MAX = 20;
 
 export const MEETING_PHOTO_TYPES = ["image/jpeg", "image/png", "image/webp"];
 
@@ -43,6 +49,20 @@ const single = (field: "meetingInPhoto" | "meetingOutPhoto") => {
 export const handleMeetingInPhoto = single("meetingInPhoto");
 /** Meeting end (in → out). */
 export const handleMeetingOutPhoto = single("meetingOutPhoto");
+
+// Meeting end: the single checkout selfie (meetingOutPhoto) PLUS any number of
+// attachment images (meetingOutImages). Uses .fields() so both land in
+// req.files; read them with filesOf(req, ...). Requests without files (plain
+// JSON) still work.
+const outFilesUpload = getUploadMiddleware("meeting-photo", 5, MEETING_OUT_IMAGES_MAX + 1, {
+  allowedMimeTypes: MEETING_PHOTO_TYPES,
+}).fields([
+  { name: "meetingOutPhoto", maxCount: 1 },
+  { name: "meetingOutImages", maxCount: MEETING_OUT_IMAGES_MAX },
+]);
+export const handleMeetingOutFiles = (req: Request, res: Response, next: NextFunction): void => {
+  outFilesUpload(req, res, (err: any) => (err ? photoError(res, err) : next()));
+};
 
 // Create meeting: keeps the existing "image" attachments (any type, many)
 // and adds the optional single "meetingInPhoto".

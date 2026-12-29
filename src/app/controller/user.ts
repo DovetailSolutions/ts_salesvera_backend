@@ -1332,7 +1332,10 @@ export const EndMeeting = async (
 
     // Meeting-out photo (optional, or required per employee — see
     // modules/meeting/meetingPhoto.ts). Checked before anything is saved.
-    const outPhotoFile = (req as any).file;
+    // The route now uses .fields(), so the selfie arrives in req.files under
+    // "meetingOutPhoto" (not req.file), alongside the optional "meetingOutImages".
+    const outPhotoFile = filesOf(req, "meetingOutPhoto")[0];
+    const outImageFiles = filesOf(req, "meetingOutImages");
     const { outRequired } = await getMeetingPhotoFlags(Number(finalUserId));
     if (outRequired && !outPhotoFile) {
       badRequest(res, "A meeting-out photo is required. Please take a photo to end the meeting.", PHOTO_REQUIRED_META("out"));
@@ -1358,6 +1361,25 @@ export const EndMeeting = async (
     if (outPhotoFile) isExist.meetingOutPhoto = photoUrlOf(outPhotoFile);
 
     await isExist.save();
+
+    // ✅ Meeting-out attachment images (optional, multiple). Stored in
+    // meeting_images with stage "out" so they stay distinct from the
+    // meeting-in images saved at creation (stage "in").
+    const outImageUrls: string[] = [];
+    if (outImageFiles.length) {
+      await MeetingImage.bulkCreate(
+        outImageFiles.map((file: any) => {
+          const url = photoUrlOf(file);
+          if (url) outImageUrls.push(url);
+          return {
+            meetingId: isExist.id,
+            meetingUserId: isExist.meetingUserId ?? null,
+            image: url,
+            stage: "out",
+          };
+        })
+      );
+    }
 
     // ✅ Day Start & End
     // FIX: was new Date() + setHours(0,0,0,0)/(23,59,59,999) — setHours
@@ -1535,6 +1557,8 @@ export const EndMeeting = async (
         meetingId: isExist.id,
         legDistance: isExist.legDistance,
         totalDistance: isExist.totalDistance,
+        meetingOutPhoto: isExist.meetingOutPhoto ?? null,
+        meetingOutImages: outImageUrls,
       }
     );
   } catch (error) {
