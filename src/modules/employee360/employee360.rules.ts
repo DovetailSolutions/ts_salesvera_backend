@@ -71,3 +71,15 @@ export const meetingFlags = (m: { status?: unknown; scheduledTime?: unknown; tim
   const longRunning = hoursOpen != null && hoursOpen > LONG_MEETING_HOURS;
   return { overdue, longRunning, hoursOpen };
 };
+
+const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+/**
+ * Weekly off days (0 = Sunday … 6 = Saturday) from the company's configured
+ * working days — the same rule as the attendance register: Sunday only when
+ * none are configured.
+ */
+export const weekOffDays = (companyWorkingDays: unknown): number[] => {
+  const working = Array.isArray(companyWorkingDays) ? companyWorkingDays.map((d) => String(d)) : [];
+  if (!working.length) return [0];
+  return WEEKDAY_NAMES.map((name, i) => (working.includes(name) ? -1 : i)).filter((i) => i >= 0);
+};

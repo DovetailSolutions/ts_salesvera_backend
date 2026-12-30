@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isOpenTask, isTaskOverdue, meetingFlags, normalizeTaskStatus } from "../../src/modules/employee360/employee360.rules";
+import { isOpenTask, isTaskOverdue, meetingFlags, normalizeTaskStatus, weekOffDays } from "../../src/modules/employee360/employee360.rules";
 
 test("task statuses stored in older spellings are normalised", () => {
   assert.equal(normalizeTaskStatus("inreview"), "in_review");
@@ -40,4 +40,11 @@ test("meeting flags: overdue booking and meetings left open", () => {
   assert.equal(long.hoursOpen, 70.43);
   assert.equal(meetingFlags({ status: "out", timeIn: "2026-12-23T07:37:00Z", timeOut: "2026-12-23T07:38:00Z" }, now).longRunning, false);
   assert.equal(meetingFlags({ status: "in", timeIn: "2026-12-29T07:00:00Z" }, now).longRunning, true, "still open after 27 h");
+});
+
+test("weekly offs follow the company's working days, Sunday when none are set", () => {
+  assert.deepEqual(weekOffDays(null), [0]);
+  assert.deepEqual(weekOffDays([]), [0]);
+  assert.deepEqual(weekOffDays(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]), [0, 6]);
+  assert.deepEqual(weekOffDays(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]), [0]);
 });

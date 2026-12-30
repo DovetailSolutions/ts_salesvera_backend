@@ -20,6 +20,7 @@ import { dropFellowAdmins, getCompanyScopedChildUserIdsFast } from "../shared/us
 import { userHasPermission } from "../../config/checkPermission";
 import { getISTDateString } from "../shared/dateUtils";
 import * as LeaveRepo from "../leave/leave.repository";
+import * as AttendanceRepo from "../attendance/attendance.repository";
 import {
   normalizeTaskStatus,
   isOpenTask,
@@ -27,6 +28,7 @@ import {
   OPEN_TASK_STATUS_VALUES,
   MEETING_SCHEDULED_STATUSES,
   meetingFlags,
+  weekOffDays,
 } from "./employee360.rules";
 
 // ============================================================
@@ -173,6 +175,15 @@ export const getEmployee360 = async (caller: Caller, userIdInput: unknown, fromI
         return s[0] || "unknown";
       };
       const perDay = [...days.entries()].map(([date, list]) => ({ date, status: dayStatus(list), list }));
+      // For the calendar: holidays and weekly offs, resolved the same way as
+      // the attendance register (company holidays; configured working days,
+      // Sunday only when none are set).
+      const [company, holidayRows]: [any, any[]] = caller.companyId
+        ? await Promise.all([
+            AttendanceRepo.findCompanyById(caller.companyId),
+            AttendanceRepo.findCompanyHolidaysInRange({ companyId: caller.companyId, startDate: range.from, endDate: range.to }),
+          ])
+        : [null, []];
       const presentDays = perDay.filter((d) => d.status === "present");
       const hours = rows.reduce((s, r) => s + num(r.working_hours), 0);
       // FIX: the average divided ALL hours by "present" days only, so hours of
@@ -196,10 +207,15 @@ export const getEmployee360 = async (caller: Caller, userIdInput: unknown, fromI
           // the auto punch-out time, not to when the person really left.
           autoCheckOuts: rows.filter((r) => r.autoPunchedOut).length,
         },
+        calendar: {
+          weekOffDays: weekOffDays(company?.companyWorkingDays),
+          holidays: holidayRows.map((h: any) => ({ date: String(h.holidayDate).slice(0, 10), name: h.holidayName ?? null })),
+        },
         records: rows.slice(0, LIST_LIMIT).map((r) => ({
           id: r.id,
           date: r.date,
           status: r.status,
+          dayType: r.dayType ?? null,
           punchIn: r.punch_in,
           punchOut: r.punch_out,
           workingHours: r.working_hours != null ? round(num(r.working_hours)) : null,
