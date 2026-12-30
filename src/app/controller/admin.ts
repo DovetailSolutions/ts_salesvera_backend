@@ -787,7 +787,11 @@ export const getMeeting = async (
      * ----------------------------------------------------
      */
     if (search) {
-      const searchTerm = `%${String(search).trim()}%`;
+      // %, _ and \ typed by the user are matched literally, not as wildcards.
+      const raw = String(search).trim().replace(/\s+/g, " ");
+      const searchTerm = `%${raw.replace(/[\\%_]/g, "\\$&")}%`;
+      // Phone: compare digits only, so "98100 10411" / "+91 9810010411" match.
+      const digits = raw.replace(/\D/g, "").replace(/^91(?=\d{10}$)/, "");
 
       meetingUserWhere[Op.or] = [
         {
@@ -800,6 +804,11 @@ export const getMeeting = async (
             [Op.iLike]: searchTerm,
           },
         },
+        // The Clients page promises "name, email, phone".
+        // Email only for "@…" or 4+ characters: a letter or two would match
+        // most addresses (e.g. "v" in "salesverademo.com").
+        ...(raw.includes("@") || raw.length >= 4 ? [{ email: { [Op.iLike]: searchTerm } }] : []),
+        ...(digits.length >= 3 ? [{ mobile: { [Op.iLike]: `%${digits}%` } }] : []),
       ];
     }
 
@@ -5052,10 +5061,14 @@ export const getClient = async (req: Request, res: Response): Promise<void> => {
       // matched literally instead of acting as wildcards.
       const searchValue = `%${search.replace(/[\\%_]/g, "\\$&")}%`;
 
+      // Phone typed with spaces / "+91" ("+91 98100 10411") → digits only.
+      const digits = search.replace(/\D/g, "").replace(/^91(?=\d{10}$)/, "");
+
       obj[Op.or] = [
         { name: { [Op.iLike]: searchValue } },
         { email: { [Op.iLike]: searchValue } },
         { mobile: { [Op.iLike]: searchValue } },
+        ...(digits.length >= 3 && digits !== search ? [{ mobile: { [Op.iLike]: `%${digits}%` } }] : []),
         { companyName: { [Op.iLike]: searchValue } },
         { city: { [Op.iLike]: searchValue } },
         { state: { [Op.iLike]: searchValue } },
@@ -5885,13 +5898,24 @@ export const getInvoice = async (req: Request, res: Response): Promise<void> => 
 
 
     
-    // 🔍 Global search
+    // 🔍 Global search — the pages promise "#, client, or company". The old
+    // companyName/city/state columns don't exist on invoices (every search
+    // failed with a 400), so match the number, the customer, and the
+    // bill-to name / company stored in the invoice JSON.
     if (search) {
-      whereCondition[Op.or] = [
-        { companyName: { [Op.like]: `%${search}%` } },
-        { city: { [Op.like]: `%${search}%` } },
-        { state: { [Op.like]: `%${search}%` } },
-      ];
+      // %, _ and \ typed by the user are matched literally, not as wildcards.
+      const raw = String(search).trim().replace(/\s+/g, " ");
+      if (raw) {
+        const term = `%${raw.replace(/[\\%_]/g, "\\$&")}%`;
+        const inJson = (key: string) =>
+          Sequelize.where(literal(`("Invoice"."invoice"->>'${key}')`), { [Op.iLike]: term });
+        whereCondition[Op.or] = [
+          { invoiceNumber: { [Op.iLike]: term } },
+          { customerName: { [Op.iLike]: term } },
+          inJson("billToName"),
+          inJson("companyName"),
+        ];
+      }
     }
 
     // 🎯 Filters
