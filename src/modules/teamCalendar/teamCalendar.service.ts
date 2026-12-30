@@ -8,6 +8,7 @@ import {
   MeetingCompany,
   Task,
   Holiday,
+  Branch,
   EmployeeExtraDetails,
 } from "../../config/dbConnection";
 import { ServiceError } from "../shared/serviceError";
@@ -16,7 +17,7 @@ import { userHasPermission } from "../../config/checkPermission";
 import { getISTDateString } from "../shared/dateUtils";
 import { OPEN_TASK_STATUS_VALUES, MEETING_SCHEDULED_STATUSES, normalizeTaskStatus } from "../employee360/employee360.rules";
 import { OPEN_STATUSES as OPEN_LEAD_STATUSES } from "../lead/lead.constants";
-import { resolveRange, celebrationsInRange, clipToRange, istDay } from "./teamCalendar.rules";
+import { resolveRange, celebrationsInRange, clipToRange, istDay, mergeHolidays } from "./teamCalendar.rules";
 
 // ============================================================
 // Team calendar — one date-wise view of what is happening in the team:
@@ -144,15 +145,21 @@ export const getTeamCalendar = async (caller: Caller, fromInput: unknown, toInpu
     (async () => {
       const rows: any[] = await (Holiday as any).findAll({
         where: { companyId, holidayDate: { [Op.between]: [range.from, range.to] } },
-        attributes: ["id", "holidayName", "holidayDate", "holidayType"],
+        attributes: ["id", "holidayName", "holidayDate", "holidayType", "branchId"],
         order: [["holidayDate", "ASC"]],
         limit: LIST_LIMIT,
       });
-      for (const r of rows) {
-        const day = String(r.holidayDate).slice(0, 10);
+      // FIX: one row per branch made the same holiday appear once per branch.
+      // One entry per day and name, listing the branches it applies to.
+      const branchIds = [...new Set(rows.map((r) => r.branchId).filter((v) => v != null))];
+      const branches: any[] = branchIds.length ? await (Branch as any).findAll({ where: { id: { [Op.in]: branchIds } }, attributes: ["id", "branchName"] }) : [];
+      const branchName = new Map(branches.map((b) => [Number(b.id), b.branchName as string]));
+      for (const h of mergeHolidays(rows, (id) => branchName.get(id) ?? null)) {
         items.push({
-          id: `holiday-${r.id}`, kind: "holiday", date: day, endDate: day, time: null,
-          title: r.holidayName || "Holiday", detail: r.holidayType || null, status: null, person: null, link: null,
+          id: `holiday-${h.id}`, kind: "holiday", date: h.date, endDate: h.date, time: null,
+          title: h.name,
+          detail: h.companyWide || !h.branches.length ? (h.type ? `${h.type} holiday` : null) : h.branches.join(", "),
+          status: null, person: null, link: null,
         });
       }
     })(),

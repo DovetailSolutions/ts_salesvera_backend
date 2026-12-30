@@ -83,3 +83,23 @@ export const weekOffDays = (companyWorkingDays: unknown): number[] => {
   if (!working.length) return [0];
   return WEEKDAY_NAMES.map((name, i) => (working.includes(name) ? -1 : i)).filter((i) => i >= 0);
 };
+
+/**
+ * The holidays that apply to one employee. Holidays are saved one row per
+ * branch (the same "Christmas" for Head Office and for each other branch),
+ * so: keep company-wide rows (no branch) and the employee's own branch;
+ * with no branch on the employee, every branch's holiday counts. One entry
+ * per day.
+ */
+export const holidaysForBranch = (
+  rows: { holidayDate: unknown; holidayName?: string | null; branchId?: number | null }[],
+  branchId: number | null | undefined
+) => {
+  const byDate = new Map<string, { date: string; name: string | null }>();
+  for (const h of rows) {
+    if (branchId != null && h.branchId != null && Number(h.branchId) !== Number(branchId)) continue;
+    const date = String(h.holidayDate).slice(0, 10);
+    if (!byDate.has(date)) byDate.set(date, { date, name: h.holidayName ?? null });
+  }
+  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+};

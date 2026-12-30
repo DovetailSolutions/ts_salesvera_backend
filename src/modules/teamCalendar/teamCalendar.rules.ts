@@ -71,3 +71,27 @@ export const clipToRange = (start: string, end: string, from: string, to: string
   start: start < from ? from : start,
   end: end > to ? to : end,
 });
+
+/**
+ * Holidays are saved one row per branch; show each holiday once a day, with
+ * the branches it applies to (none listed = company-wide).
+ */
+export const mergeHolidays = (
+  rows: { id: number; holidayDate: unknown; holidayName?: string | null; holidayType?: string | null; branchId?: number | null }[],
+  branchName: (id: number) => string | null
+) => {
+  const out = new Map<string, { id: number; date: string; name: string; type: string | null; branches: string[]; companyWide: boolean }>();
+  for (const h of rows) {
+    const date = String(h.holidayDate).slice(0, 10);
+    const name = String(h.holidayName || "Holiday").trim();
+    const key = `${date}|${name.toLowerCase()}`;
+    const entry = out.get(key) ?? { id: h.id, date, name, type: h.holidayType ?? null, branches: [], companyWide: false };
+    if (h.branchId == null) entry.companyWide = true;
+    else {
+      const b = branchName(Number(h.branchId));
+      if (b && !entry.branches.includes(b)) entry.branches.push(b);
+    }
+    out.set(key, entry);
+  }
+  return [...out.values()].sort((a, b) => a.date.localeCompare(b.date) || a.name.localeCompare(b.name));
+};

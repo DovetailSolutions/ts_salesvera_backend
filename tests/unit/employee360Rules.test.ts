@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isOpenTask, isTaskOverdue, meetingFlags, normalizeTaskStatus, weekOffDays } from "../../src/modules/employee360/employee360.rules";
+import { isOpenTask, isTaskOverdue, meetingFlags, normalizeTaskStatus, weekOffDays, holidaysForBranch } from "../../src/modules/employee360/employee360.rules";
 
 test("task statuses stored in older spellings are normalised", () => {
   assert.equal(normalizeTaskStatus("inreview"), "in_review");
@@ -47,4 +47,18 @@ test("weekly offs follow the company's working days, Sunday when none are set", 
   assert.deepEqual(weekOffDays([]), [0]);
   assert.deepEqual(weekOffDays(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]), [0, 6]);
   assert.deepEqual(weekOffDays(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]), [0]);
+});
+
+test("holidays: the employee's branch only, one per day", () => {
+  const rows = [
+    { holidayDate: "2026-12-25", holidayName: "Christmas", branchId: 1 },
+    { holidayDate: "2026-12-25", holidayName: "Christmas", branchId: 2 },
+    { holidayDate: "2026-12-31", holidayName: "Year end", branchId: 2 },
+    { holidayDate: "2026-12-26", holidayName: "Company day", branchId: null },
+  ];
+  assert.deepEqual(holidaysForBranch(rows, 1), [
+    { date: "2026-12-25", name: "Christmas" },
+    { date: "2026-12-26", name: "Company day" },
+  ]);
+  assert.deepEqual(holidaysForBranch(rows, null).map((h) => h.date), ["2026-12-25", "2026-12-26", "2026-12-31"], "no branch: all, once each");
 });

@@ -29,6 +29,7 @@ import {
   MEETING_SCHEDULED_STATUSES,
   meetingFlags,
   weekOffDays,
+  holidaysForBranch,
 } from "./employee360.rules";
 
 // ============================================================
@@ -93,8 +94,10 @@ export const getEmployee360 = async (caller: Caller, userIdInput: unknown, fromI
   if (!Number.isInteger(userId) || userId <= 0) throw new ServiceError("Valid userId is required");
   const range = resolveRange(fromInput, toInput);
 
-  // ── Access: own team only (super_admin: anyone) ──
-  if (caller.role !== "super_admin") {
+  // ── Access: own team only (super_admin: anyone). A manager may also open
+  // their own page. ──
+  const managerSelf = caller.role === "manager" && userId === caller.userId;
+  if (caller.role !== "super_admin" && !managerSelf) {
     const team = await dropFellowAdmins(caller.userId, await getCompanyScopedChildUserIdsFast(caller.userId, caller.companyId));
     if (!team.includes(userId)) throw new ServiceError("This person is not on your team", 403);
   }
@@ -209,7 +212,9 @@ export const getEmployee360 = async (caller: Caller, userIdInput: unknown, fromI
         },
         calendar: {
           weekOffDays: weekOffDays(company?.companyWorkingDays),
-          holidays: holidayRows.map((h: any) => ({ date: String(h.holidayDate).slice(0, 10), name: h.holidayName ?? null })),
+          // FIX: holidays are one row per branch, so each came back once per
+          // branch. Only the employee's own branch (and company-wide ones).
+          holidays: holidaysForBranch(holidayRows, user.branch?.id ?? null),
         },
         records: rows.slice(0, LIST_LIMIT).map((r) => ({
           id: r.id,

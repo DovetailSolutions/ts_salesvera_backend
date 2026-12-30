@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { celebrationsInRange, clipToRange, istDay, resolveRange } from "../../src/modules/teamCalendar/teamCalendar.rules";
+import { celebrationsInRange, clipToRange, istDay, mergeHolidays, resolveRange } from "../../src/modules/teamCalendar/teamCalendar.rules";
 
 const reject = (fn: () => unknown, field: string) => assert.throws(fn, (e: any) => e?.meta?.field === field);
 
@@ -37,4 +37,16 @@ test("helpers: clip a span, IST day of an instant", () => {
   assert.equal(istDay(new Date("2026-12-17T19:00:00Z")), "2026-12-18");
   assert.equal(istDay("2026-12-17"), "2026-12-17");
   assert.equal(istDay(null), null);
+});
+
+test("holidays saved per branch are shown once, with their branches", () => {
+  const names: Record<number, string> = { 1: "Head Office", 2: "Chandigarh Branch" };
+  const out = mergeHolidays([
+    { id: 11, holidayDate: "2026-12-25", holidayName: "Christmas", holidayType: "public", branchId: 1 },
+    { id: 12, holidayDate: "2026-12-25", holidayName: "Christmas", holidayType: "public", branchId: 2 },
+    { id: 13, holidayDate: "2026-12-26", holidayName: "Company day", holidayType: "company", branchId: null },
+  ], (id) => names[id] ?? null);
+  assert.equal(out.length, 2);
+  assert.deepEqual(out[0], { id: 11, date: "2026-12-25", name: "Christmas", type: "public", branches: ["Head Office", "Chandigarh Branch"], companyWide: false });
+  assert.equal(out[1].companyWide, true);
 });
