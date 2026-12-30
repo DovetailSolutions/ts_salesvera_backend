@@ -115,16 +115,34 @@ const sequelize = new Sequelize(
       acquire: Number(process.env.DB_POOL_ACQUIRE_MS) || 30_000,
       evict: 10_000,
     },
-    ...(DB_HOST !== "127.0.0.1" && DB_HOST !== "localhost"
-      ? {
-          dialectOptions: {
+    // keepAlive: the warm pool connections sit idle between requests, and
+    // the network to the remote DB silently drops idle TCP connections; the
+    // next query on one then failed with "Connection terminated
+    // unexpectedly" (a 500 for that request). TCP keep-alive probes keep
+    // them open (probe delay: afterConnect below — Sequelize doesn't pass
+    // keepAliveInitialDelayMillis on). Nothing is retried, so no query can
+    // run twice.
+    dialectOptions: {
+      keepAlive: true,
+      ...(DB_HOST !== "127.0.0.1" && DB_HOST !== "localhost"
+        ? {
             ssl: {
               require: true,
               rejectUnauthorized: false,
             },
-          },
+          }
+        : {}),
+    },
+    hooks: {
+      afterConnect: (connection: any) => {
+        // First keep-alive probe after this much idle time (the OS default
+        // can be 2 hours, longer than the network keeps an idle connection).
+        const socket = connection?.connection?.stream;
+        if (socket && typeof socket.setKeepAlive === "function") {
+          socket.setKeepAlive(true, Number(process.env.DB_KEEPALIVE_DELAY_MS) || 10_000);
         }
-      : {}),
+      },
+    },
   }
 
 
