@@ -1,4 +1,4 @@
-import { Op, fn, col, QueryTypes } from "sequelize";
+import { Op, fn, col, where as sqlWhere, QueryTypes } from "sequelize";
 import { employeeIdSearchConditions } from "../shared/employeeIdSearch";
 import { dropFellowAdmins, dropDeletedUserIds } from "../shared/userHierarchy";
 import { getObjectFromSpaces, SpacesFile } from "../../config/spaces";
@@ -502,6 +502,9 @@ const buildSearchFilter = (search: string) =>
           { lastName: { [Op.iLike]: `%${search}%` } },
           { email: { [Op.iLike]: `%${search}%` } },
           { phone: { [Op.iLike]: `%${search}%` } },
+          // Full name, so "Neha Singh" matches first + last name together
+          // (each column alone never contains the space).
+          sqlWhere(fn("concat_ws", " ", col("User.firstName"), col("User.lastName")), { [Op.iLike]: `%${search.replace(/\s+/g, " ")}%` }),
           // EMP code + company Employee ID (DVT160)
           ...employeeIdSearchConditions(search),
         ],
