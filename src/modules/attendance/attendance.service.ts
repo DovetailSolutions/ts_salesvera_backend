@@ -21,6 +21,7 @@ import { resolvePolicy, shiftWindowOn, getMyPolicySummary } from "../attendanceP
 import { classifyAttendanceDay } from "../attendancePolicy/attendancePolicy.classifier";
 import { isFlexibleTiming } from "../attendancePolicy/attendancePolicy.config";
 import { recordCompOffForDay } from "../compOff/compOff.service";
+import { isLateArrival } from "./lateArrival.rules";
 import { countLeaveRequestDays, inferLegacyLeaveTypeEnum, isUnpaidLeaveType, resolveLeaveTypeBalance } from "../leave/leave.service";
 
 // ============================================================
@@ -1899,10 +1900,8 @@ export const attendancePunchIn = async (finalUserId: number, callerCompanyId: nu
     // parseISTTime resolves the base instant via an explicit "+05:30"
     // offset; grace minutes are then pure ms arithmetic on that
     // already-correct instant.
-    const officeTimeBase = parseISTTime(today, String(officeStartTime));
-    const officeTime = new Date(officeTimeBase.getTime() + graceMinutes * 60000);
-    const punchInTime = new Date(punch_in);
-    if (punchInTime > officeTime) late = true;
+    // Same rule as a corrected (regularized) day — see lateArrival.rules.
+    late = isLateArrival(today, punch_in, String(officeStartTime), graceMinutes);
   }
 
   const punchInTime = new Date(punch_in);
@@ -2147,8 +2146,23 @@ export const applyDayClassification = async (params: {
     const dayType = getDayTypeFromWorkingHours(hours, shift, company);
     const status = hours < resolveHalfDayThresholdHours(shift, company) ? "absent" : "out";
     const reason = `${hours} h worked across ${sessions.length} session${sessions.length === 1 ? "" : "s"} (shift rules)`;
+    // FIX: an approved regularization kept the late flag of the ORIGINAL
+    // check-in (e.g. 13:15 corrected to 09:30 stayed "Late"), so the day was
+    // still counted late in the register and reports. With the corrected
+    // times, judge the day's first check-in again with the punch-in rule
+    // (shift start + company grace). Only on regularization — a normal
+    // punch-out keeps the flag set at punch-in.
+    const firstSession = params.includeRegularized && sessions.length
+      ? sessions.reduce((a, b) => (new Date(b.punch_in) < new Date(a.punch_in) ? b : a))
+      : null;
+    const lateNow = firstSession
+      ? isLateArrival(date, firstSession.punch_in, shift?.startTime, company?.lateMarkAfter ?? 0)
+      : null;
     for (const r of sessions) {
-      await r.update({ dayType, status, statusReason: reason, attendancePolicyId: null, overtime: r.id === latestId ? overtime : 0 });
+      await r.update({
+        dayType, status, statusReason: reason, attendancePolicyId: null, overtime: r.id === latestId ? overtime : 0,
+        ...(firstSession ? { late: r.id === firstSession.id ? lateNow : false } : {}),
+      });
     }
     return { status, dayType, reason, eligibleHours: hours, policyId: null };
   }
