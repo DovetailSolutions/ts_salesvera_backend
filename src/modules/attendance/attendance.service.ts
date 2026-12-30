@@ -22,6 +22,7 @@ import { classifyAttendanceDay } from "../attendancePolicy/attendancePolicy.clas
 import { isFlexibleTiming } from "../attendancePolicy/attendancePolicy.config";
 import { recordCompOffForDay } from "../compOff/compOff.service";
 import { isLateArrival } from "./lateArrival.rules";
+import { INACTIVE_USER_STATUSES, onRoster } from "./attendanceRoster.rules";
 import { countLeaveRequestDays, inferLegacyLeaveTypeEnum, isUnpaidLeaveType, resolveLeaveTypeBalance } from "../leave/leave.service";
 
 // ============================================================
@@ -48,12 +49,35 @@ const NON_STAFF_ROLES = ["admin", "user", "super_admin"];
 const onlyStaffIds = async (ids: number[]): Promise<number[]> => {
   if (!ids.length) return [];
   const rows = await (User as any).findAll({
-    // Employees the owner deleted don't appear in team attendance.
-    where: { id: { [Op.in]: ids }, role: { [Op.notIn]: NON_STAFF_ROLES }, status: { [Op.ne]: "delete" } },
+    // Employees the owner deleted don't appear in team attendance. FIX: nor
+    // do deactivated ones — they can't punch in, so today's list and the
+    // summary showed them as absent.
+    where: { id: { [Op.in]: ids }, role: { [Op.notIn]: NON_STAFF_ROLES }, status: { [Op.notIn]: INACTIVE_USER_STATUSES } },
     attributes: ["id"],
   });
   const keep = new Set(rows.map((r: any) => Number(r.id)));
   return ids.filter((id) => keep.has(Number(id)));
+};
+
+// A month register keeps a deactivated person only for a month in which they
+// have attendance (their past days stay for payroll); see attendanceRoster.rules.
+const dropDeactivatedWithoutAttendance = async (ids: number[], startDate: string, endDate: string): Promise<number[]> => {
+  if (!ids.length) return ids;
+  const inactive: any[] = await (User as any).findAll({
+    where: { id: { [Op.in]: ids }, status: "deActive" },
+    attributes: ["id"],
+    raw: true,
+  });
+  if (!inactive.length) return ids;
+  const withDays: any[] = await (Attendance as any).findAll({
+    where: { employee_id: { [Op.in]: inactive.map((r) => r.id) }, date: { [Op.between]: [startDate, endDate] } },
+    attributes: ["employee_id"],
+    group: ["employee_id"],
+    raw: true,
+  });
+  const hasDays = new Set(withDays.map((r) => Number(r.employee_id)));
+  const drop = new Set(inactive.map((r) => Number(r.id)).filter((id) => !onRoster("deActive", { hasAttendanceInRange: hasDays.has(id) })));
+  return ids.filter((id) => !drop.has(Number(id)));
 };
 
 export const getAttendance = async (loggedInId: number, callerCompanyId: number | null, query: any) => {
@@ -601,8 +625,11 @@ export const attendanceBook = async (userId: number, callerCompanyId: number | n
   const startDateStr = `${year}-${String(month).padStart(2, "0")}-01`;
   const endDateStr = `${year}-${String(month).padStart(2, "0")}-${String(totalDays).padStart(2, "0")}`;
 
+  // Deactivated people only for a month in which they have attendance.
+  const rosterIds = await dropDeactivatedWithoutAttendance(childIds, startDateStr, endDateStr);
+
   const { rows: users, count: totalCount } = await AttendanceRepo.findUsersWithAttendanceForMonth({
-    childIds,
+    childIds: rosterIds,
     search: buildSearchFilter(search),
     startDate: startDateStr as unknown as Date,
     endDate: endDateStr as unknown as Date,
