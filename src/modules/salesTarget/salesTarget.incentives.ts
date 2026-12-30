@@ -10,6 +10,7 @@ import {
 } from "./salesTarget.service";
 import { periodRange, periodLabelOf, istToday, PERIOD_TYPES } from "./salesTarget.rules";
 import { toPaise, orderNet, productContribution, entitlement, qualifies, describeRule, RuleConditions, RuleReward, WindowTotals } from "./salesTarget.math";
+import { METHOD_LABEL, PayoutMethod, assertPayable, dayName, monthName, outstandingPaise, parsePayoutInput, parseReverseReason, payoutStatus, rupees } from "./salesTarget.payout.rules";
 
 // ============================================================
 // Sales incentives: rules and one-day challenges (migration 0077).
@@ -889,6 +890,7 @@ export const getStatement = async (caller: Caller, q: any) => {
       adjustments: sum((e) => e.kind === "adjustment") / 100,
       net: sum(() => true) / 100,
     },
+    payout: await payoutSection(caller, companyId, userId, month, finalized, sum(() => true)),
     byRule: Array.from(byRule.values()).map((r) => ({ ...r, net: r.net / 100 })),
     entries: entries.map((e) => ({
       id: Number(e.id),
@@ -930,13 +932,25 @@ export const listStatements = async (caller: Caller, q: any) => {
     : [];
   const names = await people(rows.map((r) => Number(r.userId)));
   const finalized = await isFinalized(companyId, month);
+  const paid = await paidByUser(companyId, rows.map((r) => Number(r.userId)), month);
+  const paidOf = (r: any) => paid.get(Number(r.userId)) ?? 0;
+  const dueOf = (r: any) => (finalized ? outstandingPaise(Number(r.net), paidOf(r)) : 0); // only a finalised month is payable
+  const ready = await payoutsReady();
   return {
     month,
     status: finalized ? "FINALIZED" : month < monthOf(istToday()) ? "PENDING_FINALIZATION" : "OPEN",
     total: rows.reduce((s, r) => s + Number(r.net), 0) / 100,
+    // Payments ("Mark paid"): only for a finalised month, by an admin / owner.
+    paymentsReady: ready,
+    canPay: ready && finalized && (await canRecordPayouts(caller)),
+    totalPaid: rows.reduce((s, r) => s + paidOf(r), 0) / 100,
+    totalDue: rows.reduce((s, r) => s + dueOf(r), 0) / 100,
     people: rows.map((r) => ({
       user: names.get(Number(r.userId)) ?? { id: Number(r.userId) },
       earned: Number(r.earned) / 100, reversed: Number(r.reversed) / 100, adjustments: Number(r.adjustments) / 100, net: Number(r.net) / 100, entries: r.entries,
+      paid: paidOf(r) / 100,
+      due: dueOf(r) / 100,
+      payoutStatus: payoutStatus(Number(r.net), paidOf(r)),
     })),
   };
 };
@@ -971,4 +985,148 @@ export const finalizeMonth = async (caller: Caller, monthRaw: string) => {
     replacements: { companyId, month, by: caller.userId },
   });
   return { month, finalized: true, rulesChecked: rules.length, statement: await listStatements(caller, { month }).catch(() => null) };
+};
+
+// ── Payments ("Mark paid", migration 0080) ───────────────────────────────
+// An admin / owner records what was handed over for a person's FINALISED
+// month, never more than is still due. A wrong payment is reversed with a
+// reason, never deleted. The ledger above is not touched.
+
+let payoutTableOk = false;
+/** True once migration 0080 is in; until then statements show no payments and recording is refused. */
+const payoutsReady = async () => {
+  if (payoutTableOk) return true;
+  const [r]: any = await sequelize.query(`SELECT to_regclass('public.sales_incentive_payouts') IS NOT NULL AS "ok"`, { type: QueryTypes.SELECT });
+  payoutTableOk = r?.ok === true;
+  return payoutTableOk;
+};
+
+const canRecordPayouts = async (caller: Caller) => isAdmin(caller) && (await can(caller, "manage"));
+
+/** Paid (not reversed) paise per person: one month, or every month when month is null. */
+const paidByUser = async (companyId: number, userIds: number[], month: string | null, transaction?: Transaction) => {
+  const m = new Map<number, number>();
+  if (!userIds.length || !(await payoutsReady())) return m;
+  const rows: any[] = await sequelize.query(
+    `SELECT "userId", SUM("amountPaise")::bigint AS "paid" FROM "sales_incentive_payouts"
+      WHERE "companyId" = :companyId AND "userId" IN (:userIds) AND "reversedAt" IS NULL ${month ? `AND "month" = :month` : ""}
+      GROUP BY "userId"`,
+    { replacements: { companyId, userIds, month }, type: QueryTypes.SELECT, transaction }
+  );
+  rows.forEach((r) => m.set(Number(r.userId), Number(r.paid)));
+  return m;
+};
+
+const presentPayout = (p: any, names: Map<number, any>) => ({
+  id: Number(p.id),
+  month: p.month,
+  amount: Number(p.amountPaise) / 100,
+  paidOn: asDay(p.paidOn),
+  method: p.method,
+  reference: p.reference ?? null,
+  note: p.note ?? null,
+  paidBy: names.get(Number(p.paidBy)) ?? { id: Number(p.paidBy) },
+  createdAt: p.createdAt,
+  reversed: !!p.reversedAt,
+  reversedAt: p.reversedAt ?? null,
+  reversedBy: p.reversedBy ? names.get(Number(p.reversedBy)) ?? { id: Number(p.reversedBy) } : null,
+  reverseReason: p.reverseReason ?? null,
+});
+
+/** A statement's payment part: the month's payments and what is due, plus the person's overall balance. */
+const payoutSection = async (caller: Caller, companyId: number, userId: number, month: string, finalized: boolean, netPaise: number) => {
+  if (!(await payoutsReady())) return { ready: false, canPay: false };
+  const items: any[] = await sequelize.query(
+    `SELECT * FROM "sales_incentive_payouts" WHERE "companyId" = :companyId AND "userId" = :userId AND "month" = :month ORDER BY "createdAt", "id"`,
+    { replacements: { companyId, userId, month }, type: QueryTypes.SELECT }
+  );
+  const paid = items.filter((p) => !p.reversedAt).reduce((s, p) => s + Number(p.amountPaise), 0);
+  // Overall: the net of every finalised month minus everything paid.
+  const [all]: any = await sequelize.query(
+    `SELECT COALESCE(SUM(e."deltaPaise"), 0)::bigint AS "net" FROM "sales_incentive_entries" e
+      WHERE e."companyId" = :companyId AND e."userId" = :userId
+        AND e."postingMonth" IN (SELECT "month" FROM "sales_incentive_months" WHERE "companyId" = :companyId)`,
+    { replacements: { companyId, userId }, type: QueryTypes.SELECT }
+  );
+  const paidAll = (await paidByUser(companyId, [userId], null)).get(userId) ?? 0;
+  const names = await people([...new Set(items.flatMap((p) => [Number(p.paidBy), Number(p.reversedBy) || 0]).filter(Boolean))]);
+  return {
+    ready: true,
+    canPay: finalized && (await canRecordPayouts(caller)),
+    status: payoutStatus(netPaise, paid),
+    paid: paid / 100,
+    due: (finalized ? outstandingPaise(netPaise, paid) : 0) / 100,
+    items: items.map((p) => presentPayout(p, names)),
+    // balance > 0: still to be paid; < 0: paid more than was finally earned (a later correction).
+    overall: { earnedFinal: Number(all.net) / 100, paid: paidAll / 100, balance: (Number(all.net) - paidAll) / 100 },
+  };
+};
+
+const notifyPayout = async (userId: number, title: string, body: string, extra: any) => {
+  try {
+    await sendNotification({ receiverId: userId, senderId: null, type: NotificationType.SALES_TARGET, title, body, data: { screen: "sales_incentive", ...extra } });
+  } catch (e: any) {
+    console.error(`${TAG} payout notification failed:`, e?.message || e);
+  }
+};
+
+const assertPayoutsAllowed = async (caller: Caller) => {
+  await assertManage(caller);
+  if (!isAdmin(caller)) throw new ServiceError("Only an admin or the owner can record incentive payments", 403);
+  if (!(await payoutsReady())) throw new ServiceError("Incentive payments aren't set up yet (migration 0080)", 503, { code: "PAYOUTS_NOT_READY" });
+};
+
+/** POST /incentives/payouts — records a payment for a person's finalised month (not more than is due). */
+export const recordPayout = async (caller: Caller, body: any) => {
+  await assertPayoutsAllowed(caller);
+  const input = parsePayoutInput(body, istToday());
+  const companyId = companyOf(caller);
+  if (!(await peopleInScope(caller)).includes(input.userId)) throw new ServiceError("That person isn't in your company", 404);
+  const row = await sequelize.transaction(async (transaction) => {
+    await sequelize.query(`SELECT pg_advisory_xact_lock(hashtext(:k))`, { replacements: { k: `sales_incentive_payout:${companyId}:${input.userId}` }, transaction });
+    const finalized = await isFinalized(companyId, input.month, transaction);
+    const [n]: any = await sequelize.query(
+      `SELECT COALESCE(SUM("deltaPaise"), 0)::bigint AS "net" FROM "sales_incentive_entries" WHERE "companyId" = :companyId AND "userId" = :userId AND "postingMonth" = :month`,
+      { replacements: { companyId, userId: input.userId, month: input.month }, type: QueryTypes.SELECT, transaction }
+    );
+    const paidPaise = (await paidByUser(companyId, [input.userId], input.month, transaction)).get(input.userId) ?? 0;
+    assertPayable({ finalized, netPaise: Number(n.net), paidPaise, amountPaise: input.amountPaise });
+    const [r]: any = await sequelize.query(
+      `INSERT INTO "sales_incentive_payouts" ("companyId", "userId", "month", "amountPaise", "paidOn", "method", "reference", "note", "paidBy")
+       VALUES (:companyId, :userId, :month, :amountPaise, :paidOn, :method, :reference, :note, :paidBy) RETURNING *`,
+      { replacements: { companyId, ...input, paidBy: caller.userId }, type: QueryTypes.SELECT, transaction }
+    );
+    return r;
+  });
+  console.log(`${TAG} payout #${row.id}: ${rupees(input.amountPaise)} to user ${input.userId} for ${input.month} by ${caller.userId}`);
+  await notifyPayout(input.userId, "Incentive paid",
+    `${rupees(input.amountPaise)} of your ${monthName(input.month)} incentive was paid (${METHOD_LABEL[input.method as PayoutMethod]}) on ${dayName(input.paidOn)}.`,
+    { kind: "incentive_paid", month: input.month, payoutId: Number(row.id), amount: input.amountPaise / 100 });
+  return getStatement(caller, { month: input.month, userId: input.userId });
+};
+
+/** POST /incentives/payouts/:id/reverse — marks a wrong payment reversed (kept, with the reason). */
+export const reversePayout = async (caller: Caller, id: number, body: any) => {
+  await assertPayoutsAllowed(caller);
+  const reason = parseReverseReason(body);
+  const companyId = companyOf(caller);
+  const scope = await peopleInScope(caller);
+  const row = await sequelize.transaction(async (transaction) => {
+    const [p]: any = await sequelize.query(`SELECT * FROM "sales_incentive_payouts" WHERE "id" = :id AND "companyId" = :companyId FOR UPDATE`, {
+      replacements: { id, companyId }, type: QueryTypes.SELECT, transaction,
+    });
+    if (!p || !scope.includes(Number(p.userId))) throw new ServiceError("Payment not found", 404);
+    if (p.reversedAt) throw new ServiceError("This payment is already reversed", 409, { code: "ALREADY_REVERSED" });
+    const [r]: any = await sequelize.query(
+      `UPDATE "sales_incentive_payouts" SET "reversedAt" = NOW(), "reversedBy" = :by, "reverseReason" = :reason WHERE "id" = :id RETURNING *`,
+      { replacements: { id, by: caller.userId, reason }, type: QueryTypes.SELECT, transaction }
+    );
+    return r;
+  });
+  const amountPaise = Number(row.amountPaise);
+  console.log(`${TAG} payout #${row.id} reversed by ${caller.userId}: ${reason}`);
+  await notifyPayout(Number(row.userId), "Incentive payment reversed",
+    `The ${rupees(amountPaise)} payment of your ${monthName(row.month)} incentive (${dayName(asDay(row.paidOn))}) was reversed: ${reason}`,
+    { kind: "incentive_payment_reversed", month: row.month, payoutId: Number(row.id), amount: amountPaise / 100 });
+  return getStatement(caller, { month: row.month, userId: Number(row.userId) });
 };
