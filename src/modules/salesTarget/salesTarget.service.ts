@@ -566,7 +566,8 @@ const targetWhere = async (caller: Caller, f: ListFilters, replacements: Record<
     replacements.managerId = f.managerId;
   }
   if (f.search) {
-    clauses.push(`(t."name" ILIKE :like OR au."firstName" ILIKE :like OR au."lastName" ILIKE :like OR au."email" ILIKE :like OR au."employeeCode" ILIKE :like)`);
+    // Full name too, so "Neha Singh" finds Neha Singh (first and last name are separate columns).
+    clauses.push(`(t."name" ILIKE :like OR au."firstName" ILIKE :like OR au."lastName" ILIKE :like OR CONCAT_WS(' ', au."firstName", au."lastName") ILIKE :like OR au."email" ILIKE :like OR au."employeeCode" ILIKE :like)`);
     replacements.like = `%${f.search.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
   }
   return clauses.join(" AND ");
