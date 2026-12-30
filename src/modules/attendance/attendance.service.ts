@@ -681,7 +681,8 @@ export const attendanceBook = async (userId: number, callerCompanyId: number | n
     return {
       id: u.id,
       employeeCode: u.employeeCode ?? null,
-      name: `${u.firstName} ${u.lastName}`,
+      // FIX: a missing last name showed as "Bindu null".
+      name: [u.firstName, u.lastName].map((p: any) => String(p ?? "").trim()).filter(Boolean).join(" ") || u.email,
       email: u.email,
       dob: u.dob,
       profile: u.profile,

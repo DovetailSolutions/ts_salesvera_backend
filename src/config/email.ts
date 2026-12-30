@@ -48,7 +48,8 @@ export const sendEmail = async (
   lastName: string
 ) => {
   try {
-    const fullName = `${firstName} ${lastName}`;
+    // A missing last name must not print as "null" in the email.
+    const fullName = [firstName, lastName].map((p) => String(p ?? "").trim()).filter(Boolean).join(" ");
 
     const response = await transporter.sendMail({
       from: `"Support Team 👨‍💻" <${process.env.EMAIL_FROM || "salesvera@dovetailsolutions.in"}>`,
