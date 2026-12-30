@@ -20,6 +20,14 @@ import { dropFellowAdmins, getCompanyScopedChildUserIdsFast } from "../shared/us
 import { userHasPermission } from "../../config/checkPermission";
 import { getISTDateString } from "../shared/dateUtils";
 import * as LeaveRepo from "../leave/leave.repository";
+import {
+  normalizeTaskStatus,
+  isOpenTask,
+  isTaskOverdue,
+  OPEN_TASK_STATUS_VALUES,
+  MEETING_SCHEDULED_STATUSES,
+  meetingFlags,
+} from "./employee360.rules";
 
 // ============================================================
 // Employee 360 — everything about one person on one screen, for admins,
@@ -150,7 +158,7 @@ export const getEmployee360 = async (caller: Caller, userIdInput: unknown, fromI
     guard("attendance", canAttendance, async () => {
       const rows: any[] = await (Attendance as any).findAll({
         where: { employee_id: userId, date: { [Op.between]: [range.from, range.to] } },
-        attributes: ["id", "date", "status", "dayType", "punch_in", "punch_out", "working_hours", "late", "earlyDeparture", "overtime", "locationNameIn", "locationNameOut", "totalTravelDistanceKm", "attendanceSource"],
+        attributes: ["id", "date", "status", "dayType", "punch_in", "punch_out", "working_hours", "late", "earlyDeparture", "overtime", "locationNameIn", "locationNameOut", "totalTravelDistanceKm", "attendanceSource", "statusReason", "autoPunchedOut", "originalPunchIn", "originalPunchOut"],
         order: [["date", "DESC"], ["punch_in", "DESC"]],
       });
       // One status per day (several punch sessions can share a date).
@@ -184,6 +192,9 @@ export const getEmployee360 = async (caller: Caller, userIdInput: unknown, fromI
           workedDays,
           avgWorkingHours: workedDays ? round(hours / workedDays) : 0,
           travelKm: round(rows.reduce((s, r) => s + num(r.totalTravelDistanceKm), 0)),
+          // Sessions the system closed (missed punch-out): their hours run to
+          // the auto punch-out time, not to when the person really left.
+          autoCheckOuts: rows.filter((r) => r.autoPunchedOut).length,
         },
         records: rows.slice(0, LIST_LIMIT).map((r) => ({
           id: r.id,
@@ -198,6 +209,13 @@ export const getEmployee360 = async (caller: Caller, userIdInput: unknown, fromI
           locationOut: r.locationNameOut ?? null,
           travelKm: r.totalTravelDistanceKm != null ? round(num(r.totalTravelDistanceKm)) : null,
           source: r.attendanceSource ?? null,
+          // Why the attendance policy gave this status (e.g. "2.71 h worked … (shift rules)").
+          reason: r.statusReason ?? null,
+          autoCheckOut: !!r.autoPunchedOut,
+          // A regularization replaced the punch times; these are what was there before.
+          corrected: r.attendanceSource === "REGULARIZATION",
+          originalPunchIn: r.attendanceSource === "REGULARIZATION" ? r.originalPunchIn ?? null : null,
+          originalPunchOut: r.attendanceSource === "REGULARIZATION" ? r.originalPunchOut ?? null : null,
         })),
       };
     }),
@@ -216,18 +234,25 @@ export const getEmployee360 = async (caller: Caller, userIdInput: unknown, fromI
         limit: 2000,
       });
       const byStatus = countBy(rows, (r) => r.status);
+      const nowMs = Date.now();
+      const flagsOf = (r: any) => meetingFlags({ status: r.status, scheduledTime: r.scheduledTime, timeIn: r.meetingTimeIn, timeOut: r.meetingTimeOut }, nowMs);
+      const flagged = rows.map(flagsOf);
       return {
         summary: {
           total: rows.length,
           // An ended meeting is "out" (the app counts out + completed as done).
           completed: (byStatus.out || 0) + (byStatus.completed || 0),
           inProgress: byStatus.in || 0,
-          scheduled: byStatus.pending || 0,
+          // FIX: only "pending" was counted, but the app saves a booked meeting
+          // as "scheduled", so the summary said 0 while the table listed one.
+          scheduled: MEETING_SCHEDULED_STATUSES.reduce((s, k) => s + (byStatus[k] || 0), 0),
+          overdue: flagged.filter((f) => f.overdue).length,
+          longRunning: flagged.filter((f) => f.longRunning).length,
           cancelled: byStatus.cancelled || 0,
           clientsMet: new Set(rows.filter((r) => r.status === "out" || r.status === "completed").map((r) => r.MeetingCompany?.id).filter(Boolean)).size,
           distanceKm: round(rows.reduce((s, r) => s + num(r.totalDistance), 0)),
         },
-        records: rows.slice(0, LIST_LIMIT).map((r) => ({
+        records: rows.slice(0, LIST_LIMIT).map((r, i) => ({
           id: r.id,
           client: r.MeetingCompany?.companyName ?? null,
           contactPerson: r.MeetingCompany?.personName ?? null,
@@ -238,6 +263,7 @@ export const getEmployee360 = async (caller: Caller, userIdInput: unknown, fromI
           timeIn: r.meetingTimeIn,
           timeOut: r.meetingTimeOut,
           distanceKm: r.totalDistance != null ? round(num(r.totalDistance)) : null,
+          ...flagged[i],
         })),
       };
     }),
@@ -374,28 +400,31 @@ export const getEmployee360 = async (caller: Caller, userIdInput: unknown, fromI
       const rows: any[] = await (Task as any).findAll({
         where: {
           assignedTo: userId,
-          [Op.or]: [{ createdAt: inRange }, { dueDate: { [Op.between]: [range.from, range.to] } }, { status: { [Op.in]: ["todo", "in_progress", "in_review"] } }],
+          [Op.or]: [{ createdAt: inRange }, { dueDate: { [Op.between]: [range.from, range.to] } }, { status: { [Op.in]: OPEN_TASK_STATUS_VALUES } }],
         },
         attributes: ["id", "title", "status", "priority", "dueDate", "completedAt", "createdAt"],
         order: [["createdAt", "DESC"]],
         limit: 2000,
       });
       const today = getISTDateString();
-      const open = rows.filter((r) => ["todo", "in_progress", "in_review"].includes(r.status));
+      // FIX: older rows hold "inreview" / "done"; they showed as "Inreview" and
+      // were left out of the open / completed counts. Normalise first.
+      const open = rows.filter((r) => isOpenTask(r.status));
       return {
         summary: {
           total: rows.length,
           open: open.length,
-          completed: rows.filter((r) => r.status === "completed").length,
-          overdue: open.filter((r) => r.dueDate && String(r.dueDate).slice(0, 10) < today).length,
+          completed: rows.filter((r) => normalizeTaskStatus(r.status) === "completed").length,
+          overdue: rows.filter((r) => isTaskOverdue(r.status, r.dueDate, today)).length,
         },
         records: rows.slice(0, LIST_LIMIT).map((r) => ({
           id: r.id,
           title: r.title,
-          status: r.status,
+          status: normalizeTaskStatus(r.status),
           priority: r.priority,
           dueDate: r.dueDate,
           completedAt: r.completedAt,
+          overdue: isTaskOverdue(r.status, r.dueDate, today),
         })),
       };
     }),
