@@ -80,6 +80,7 @@ import { getTallyBranchLock } from "../../modules/shared/tallyBranchLock";
 import * as ClientService from "../../modules/client/client.service";
 import * as ClientController from "../../modules/client/client.controller";
 import * as InventoryService from "../../modules/inventory/inventory.service";
+import { parseServicePeriod, servicePeriodToSave } from "../../modules/inventory/servicePeriod.rules";
 
 const getPagination = (req: Request) => {
   const page = Number(req.query.page || 1);
@@ -3674,6 +3675,8 @@ export const addSubCategory = async (
     const stockInput = InventoryService.parseStockInput(req.body);
     const itemType = parseItemType(req.body?.itemType);
     if (itemType === "service" && stockInput.trackStock) throw new ServiceError(SERVICE_NO_STOCK, 400, { code: "SERVICE_NO_STOCK" });
+    // How often a service is billed (monthly / quarterly / half_yearly / yearly); refused for a product.
+    const servicePeriod = servicePeriodToSave(itemType ?? null, parseServicePeriod(req.body?.servicePeriod));
     // Tally connected → Track stock can't be switched on from here.
     await InventoryService.assertStockSettingsEditable((userData as any)?.companyId, null, stockInput);
     const subCategory = await SubCategory.create({
@@ -3694,6 +3697,7 @@ export const addSubCategory = async (
       totaledit:totaledit ?? false,
       discountedit:discountedit ?? false,
       ...(itemType ? { itemType } : {}),
+      ...(servicePeriod ? { servicePeriod } : {}),
     });
     if (InventoryService.hasStockInput(stockInput)) {
       const actor = { userId: Number(loggedInId), role: String(userData?.role) };
@@ -3793,6 +3797,9 @@ export const updateSubCategory = async (req: Request, res: Response) => {
         ? req.body.trackStock === true || req.body.trackStock === "true"
         : !!(existingSubCategory as any).trackStock;
       if (nextType === "service" && nextTrack) throw new ServiceError(SERVICE_NO_STOCK, 400, { code: "SERVICE_NO_STOCK" });
+      // Billing period: only a service keeps one; switching to Product clears it.
+      const periodToSave = servicePeriodToSave(nextType, parseServicePeriod(req.body?.servicePeriod), (existingSubCategory as any).servicePeriod);
+      if (periodToSave !== undefined) object.servicePeriod = periodToSave;
     }
 
     object.managerId = loggedInId;

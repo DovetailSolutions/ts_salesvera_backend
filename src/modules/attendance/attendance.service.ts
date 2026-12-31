@@ -22,7 +22,7 @@ import { classifyAttendanceDay } from "../attendancePolicy/attendancePolicy.clas
 import { isFlexibleTiming } from "../attendancePolicy/attendancePolicy.config";
 import { recordCompOffForDay } from "../compOff/compOff.service";
 import { isLateArrival } from "./lateArrival.rules";
-import { INACTIVE_USER_STATUSES, onRoster } from "./attendanceRoster.rules";
+import { INACTIVE_USER_STATUSES, onRoster, deactivatedFrom } from "./attendanceRoster.rules";
 import { countLeaveRequestDays, inferLegacyLeaveTypeEnum, isUnpaidLeaveType, resolveLeaveTypeBalance } from "../leave/leave.service";
 
 // ============================================================
@@ -691,6 +691,9 @@ export const attendanceBook = async (userId: number, callerCompanyId: number | n
       dayTypes,
       leaveTypes,
       flags,
+      // Day ("YYYY-MM-DD") from which a deactivated person's empty days show
+      // as "DA" instead of "A"; null for everyone else.
+      deactivatedFrom: deactivatedFrom(u.status, u.updatedAt),
     };
   });
 
@@ -898,6 +901,7 @@ export const exportAttendanceBookExcel = async (loggedInId: number, callerCompan
     if (apiDayType === "half_day") return "HD";
     if (workedThisDay) return "P";
     if (apiStatus === "leaveApproved") return "L";
+    if (u.deactivatedFrom && d.dateStr >= u.deactivatedFrom) return "DA";
     return "A";
   };
 
@@ -1048,6 +1052,7 @@ export const exportAttendanceBookExcel = async (loggedInId: number, callerCompan
     ["R", "Leave Rejected"],
     ["H", "Holiday"],
     ["OFF", "Weekly Off"],
+    ["DA", "Deactivated (from the day the account was deactivated; not counted as absent)"],
     ["-", "Future date"],
     [],
     ["Summary column", "Meaning"],
