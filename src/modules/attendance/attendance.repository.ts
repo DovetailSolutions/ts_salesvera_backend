@@ -203,7 +203,7 @@ export const findUsersWithAttendanceForMonth = (params: {
       id: { [Op.in]: params.childIds },
       ...params.search,
     },
-    attributes: ["id", "employeeCode", "firstName", "lastName", "role", "email", "dob", "profile"],
+    attributes: ["id", "employeeCode", "firstName", "lastName", "role", "email", "dob", "profile", "status", "updatedAt"],
     include: [
       {
         model: Attendance,
