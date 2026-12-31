@@ -32,6 +32,8 @@ export interface SubCategoryAttributes {
   stockFromTally?: boolean;
   itemType?: "product" | "service" | null;
   images?: any[];
+  // Migration 0081: how often a service is billed (NULL for products).
+  servicePeriod?: "monthly" | "quarterly" | "half_yearly" | "yearly" | null;
 }
 
 export interface SubCategoryCreationAttributes
@@ -66,6 +68,8 @@ export class SubCategory
   // and item photos (DO Spaces), see modules/inventory/inventory.images.service.ts.
   public itemType?: "product" | "service" | null;
   public images?: any[];
+  // Migration 0081: how often a service is billed (NULL for products).
+  public servicePeriod?: "monthly" | "quarterly" | "half_yearly" | "yearly" | null;
   static initModel(sequelize: Sequelize) {
     SubCategory.init(
       {
@@ -177,6 +181,10 @@ export class SubCategory
           type: DataTypes.JSONB,
           allowNull: false,
           defaultValue: [],
+        },
+        servicePeriod: {
+          type: DataTypes.STRING(12),
+          allowNull: true,
         },
         status: {
           type: DataTypes.ENUM("draft", "sent", "accepted", "imported", "rejected"),
