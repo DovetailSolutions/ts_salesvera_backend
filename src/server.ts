@@ -39,6 +39,7 @@ import authRoutes from "./modules/auth/auth.routes";
 import preferencesRoutes from "./modules/preferences/preferences.routes";
 import reportsRoutes from "./modules/reports/reports.routes";
 import meetingRoutes from "./modules/meeting/meeting.routes";
+import meetingSummaryRoutes from "./modules/meeting/meetingSummary.routes";
 import { contactPublicRoutes, contactAdminRoutes } from "./modules/contact/contact.routes";
 import superAdminRoutes from "./modules/superAdmin/superAdmin.routes";
 import planAccessRoutes from "./modules/subscription/planAccess.routes";
@@ -159,6 +160,9 @@ app.use("/admin", authRoutes);
 app.use("/admin", preferencesRoutes);
 app.use("/admin", reportsRoutes);
 app.use("/admin", meetingRoutes);
+// AI Meeting Summary — web (/admin) and the mobile app (/api).
+app.use("/admin", meetingSummaryRoutes);
+app.use("/api", meetingSummaryRoutes);
 app.use("/admin", announcementRoutes);
 app.use("/admin", managerCapabilitiesRoutes);
 app.use("/admin", managerDashboardRoutes);
